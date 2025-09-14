@@ -11,49 +11,14 @@ from rich.align import Align
 from rich.table import Table
 
 class ExecutionVisualizer:
-    def __init__(self, plan_graph):
-        self.log_messages = []
-        
-        # Build NetworkX graph exactly like your test.py
-        self.G = nx.DiGraph()
-        
-        # Add all nodes with their data
-        for node in plan_graph.get("nodes", []):
-            node_id = node["id"]
-            
-            # 🔧 FIX: Handle ROOT node specially (no agent field)
-            if node_id == "ROOT":
-                self.G.add_node(
-                    node_id, 
-                    status="completed",
-                    started=None, 
-                    completed=None,
-                    agent="System",  # ✅ Add default agent for ROOT
-                    description=node.get("description", "Initial Query")
-                )
-            else:
-                # 🔧 FIX: Handle regular nodes (must have agent field)
-                if "agent" not in node:
-                    print(f"⚠️  Warning: Node {node_id} missing 'agent' field, using default")
-                    agent = "UnknownAgent"
-                else:
-                    agent = node["agent"]
-                
-                self.G.add_node(
-                    node_id, 
-                    status=node.get("status", "pending"),
-                    started=None, 
-                    completed=None,
-                    agent=agent,
-                    description=node.get("description", f"Task {node_id}")
-                )
-        
-        # Add edges exactly like your test.py  
-        for edge in plan_graph.get("links", []):
-            self.G.add_edge(edge["source"], edge["target"])
+    def __init__(self, context):
+        """Reference the same NetworkX graph instead of rebuilding"""
+        self.context = context
+        self.G = context.plan_graph  # Direct reference to same graph
+        self.log_messages = []  # Initialize log messages list
 
     def get_log_panel(self):
-        log_text = "\n".join(self.log_messages[-8:]) or "🚀 Starting execution..."
+        log_text = "\n".join(self.log_messages) or "🚀 Starting execution..."
         return Panel(Align.left(log_text), title="📋 Execution Log", border_style="cyan")
 
     def build_tree(self, node_id="ROOT", visited_global=None):
@@ -150,40 +115,13 @@ class ExecutionVisualizer:
         layout["log"].update(self.get_log_panel())
         return layout
 
-    # Execution methods exactly like your test.py
-    def get_ready_nodes(self):
-        ready = []
-        for node in self.G.nodes:
-            if self.G.nodes[node]["status"] != "pending":
-                continue
-            preds = list(self.G.predecessors(node))
-            if all(self.G.nodes[p]["status"] == "completed" for p in preds):
-                ready.append(node)
-        return ready
-
-    def mark_running(self, node_id):
+    def add_log_message(self, message):
+        """Add a log message for display"""
         timestamp = datetime.now().strftime("%H:%M:%S")
-        agent = self.G.nodes[node_id]["agent"]
-        desc = self.G.nodes[node_id]["description"][:40] + "..."
-        self.log_messages.append(f"[{timestamp}] 🔄 Starting {node_id} ({agent}): {desc}")
-        self.G.nodes[node_id]["status"] = "running"
-        self.G.nodes[node_id]["started"] = datetime.now()
-
-    def mark_completed(self, node_id):
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        agent = self.G.nodes[node_id]["agent"]
-        self.log_messages.append(f"[{timestamp}] ✅ Completed {node_id} ({agent})")
-        self.G.nodes[node_id]["status"] = "completed"
-        self.G.nodes[node_id]["completed"] = datetime.now()
-
-    def mark_failed(self, node_id, error=None):
-        timestamp = datetime.now().strftime("%H:%M:%S")
-        agent = self.G.nodes[node_id]["agent"]
-        error_msg = f": {str(error)[:30]}..." if error else ""
-        self.log_messages.append(f"[{timestamp}] ❌ Failed {node_id} ({agent}){error_msg}")
-        self.G.nodes[node_id]["status"] = "failed"
-
+        self.log_messages.append(f"[{timestamp}] {message}")
+    
     def is_finished(self):
+        """Check if execution is finished"""
         return all(
             self.G.nodes[n]["status"] in ["completed", "failed"] 
             for n in self.G.nodes if n != "ROOT"

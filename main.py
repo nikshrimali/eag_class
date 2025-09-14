@@ -92,7 +92,7 @@ async def main():
             
             # Process with AgentLoop4 - returns ExecutionContextManager object
             log_step("🔄 Processing with AgentLoop4...")
-            execution_context = await agent_loop.run(query, file_manifest, {}, uploaded_files)
+            execution_context = await agent_loop.run(query, file_manifest, uploaded_files)
             
             # Analyze results directly from NetworkX graph
             print("\n" + "="*60)

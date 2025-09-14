@@ -166,6 +166,9 @@ async def smart_web_extract(url: str, timeout: int = 5) -> dict:
         visible_text = BeautifulSoup(html, "html.parser").get_text(separator="\n", strip=True)
         trafilatura_text = trafilatura.extract(html)
         best_text, best_source = choose_best_text(visible_text, main_text, trafilatura_text)
+        
+        # ✅ NEW: Extract images
+        images = extract_images_from_html(html, url)
 
         if len(best_text) >= 300:
             return {
@@ -176,7 +179,8 @@ async def smart_web_extract(url: str, timeout: int = 5) -> dict:
                 "main_text": main_text,
                 "trafilatura_text": trafilatura_text,
                 "best_text": ascii_only(best_text),
-                "best_text_source": best_source
+                "best_text_source": best_source,
+                "images": images  # ✅ NEW: Image data
             }
 
         print("Fast scrape too small, falling back...")
@@ -201,3 +205,153 @@ if __name__ == "__main__":
     print("🚀 Trying smart scrape first...")
     result = asyncio.run(smart_web_extract(url))
     print(json.dumps(result, ensure_ascii=False))
+
+def extract_images_from_html(html: str, base_url: str) -> list:
+    """Extract curated images with token-efficient output"""
+    soup = BeautifulSoup(html, "html.parser")
+    images = []
+    
+    # Find all img tags
+    img_tags = soup.find_all('img')
+    
+    for img in img_tags:
+        src = img.get('src', '')
+        if not src:
+            continue
+            
+        # Convert relative URLs to absolute
+        if src.startswith('//'):
+            src = 'https:' + src
+        elif src.startswith('/'):
+            from urllib.parse import urljoin
+            src = urljoin(base_url, src)
+        elif not src.startswith(('http://', 'https://')):
+            from urllib.parse import urljoin
+            src = urljoin(base_url, src)
+        
+        # ✅ STRICT FORMAT FILTERING: Only jpg, jpeg, png, webp
+        if not _is_valid_image_format(src):
+            continue
+            
+        # ✅ CONFIDENCE FILTERING: Only high-confidence images
+        confidence_score = _calculate_image_confidence(src, img)
+        if confidence_score < 0.7:  # 70% confidence threshold
+            continue
+        
+        # ✅ TOKEN-EFFICIENT: Only include non-empty fields
+        image_data = {'url': src}
+        
+        # Add optional fields only if they have meaningful values
+        alt_text = img.get('alt', '').strip()
+        if alt_text:
+            image_data['alt_text'] = alt_text
+            
+        title = img.get('title', '').strip() 
+        if title:
+            image_data['title'] = title
+            
+        width = img.get('width', '').strip()
+        if width:
+            image_data['width'] = width
+            
+        height = img.get('height', '').strip()
+        if height:
+            image_data['height'] = height
+            
+        class_attr = ' '.join(img.get('class', [])).strip()
+        if class_attr:
+            image_data['class'] = class_attr
+            
+        loading = img.get('loading', '').strip()
+        if loading:
+            image_data['loading'] = loading
+        
+        # Add confidence score for FormatterAgent decision-making
+        image_data['confidence'] = confidence_score
+        
+        images.append(image_data)
+    
+    # Sort by confidence and return top 5
+    images.sort(key=lambda x: x['confidence'], reverse=True)
+    return images[:5]
+
+def _is_valid_image_format(src: str) -> bool:
+    """Check if image URL has acceptable format"""
+    src_lower = src.lower()
+    
+    # ✅ STRICT: Only jpg, jpeg, png, webp
+    valid_formats = ['.jpg', '.jpeg', '.png', '.webp']
+    
+    # Check if URL ends with valid format
+    if any(src_lower.endswith(fmt) for fmt in valid_formats):
+        return True
+    
+    # Check if URL contains valid format with query params
+    if any(fmt in src_lower for fmt in valid_formats):
+        return True
+        
+    return False
+
+def _calculate_image_confidence(src: str, img_tag) -> float:
+    """Calculate confidence score for image relevance (0.0 to 1.0)"""
+    confidence = 0.0
+    
+    # Base confidence
+    confidence += 0.3
+    
+    # ✅ POSITIVE SIGNALS
+    
+    # Strong alt text (+0.4)
+    alt_text = img_tag.get('alt', '').strip()
+    if len(alt_text) > 10:
+        confidence += 0.4
+    elif len(alt_text) > 3:
+        confidence += 0.2
+    
+    # Meaningful dimensions (+0.2)
+    width = img_tag.get('width', '')
+    height = img_tag.get('height', '')
+    try:
+        if width and height:
+            w, h = int(width), int(height)
+            if w >= 200 and h >= 150:  # Reasonable content image size
+                confidence += 0.2
+    except (ValueError, TypeError):
+        pass
+    
+    # Content-suggesting classes (+0.2)
+    class_attr = ' '.join(img_tag.get('class', [])).lower()
+    content_classes = ['hero', 'feature', 'product', 'gallery', 'main', 'content', 'article']
+    if any(cls in class_attr for cls in content_classes):
+        confidence += 0.2
+    
+    # High-quality image indicators (+0.1)
+    if any(indicator in src.lower() for indicator in ['hd', 'high-res', 'large', '2x', '3x']):
+        confidence += 0.1
+    
+    # ✅ NEGATIVE SIGNALS
+    
+    # Skip patterns (-0.8)
+    skip_patterns = [
+        'favicon', 'icon', 'logo', 'sprite', 'pixel', 'tracking',
+        'ad.', 'ads.', 'banner', 'button', 'arrow', '1x1', 'donate'
+    ]
+    
+    src_lower = src.lower()
+    if any(pattern in src_lower for pattern in skip_patterns):
+        confidence -= 0.8
+    
+    # Skip icon classes (-0.5)
+    if any(cls in class_attr for cls in ['icon', 'sprite', 'emoji', 'avatar', 'donate']):
+        confidence -= 0.5
+    
+    # Tiny images (-0.3)
+    try:
+        if width and height:
+            w, h = int(width), int(height)
+            if w < 100 or h < 100:
+                confidence -= 0.3
+    except (ValueError, TypeError):
+        pass
+    
+    return max(0.0, min(1.0, confidence))  # Clamp between 0-1

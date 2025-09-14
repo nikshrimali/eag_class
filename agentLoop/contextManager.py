@@ -1,4 +1,4 @@
-# contextManager.py – 100% NetworkX Graph-First (SIMPLIFIED)
+# contextManager.py - Essential Functionality + Simple Output Chain
 
 import networkx as nx
 import json
@@ -7,81 +7,69 @@ from datetime import datetime
 from pathlib import Path
 import asyncio
 from action.executor import run_user_code
-from rich.console import Console
-from rich.prompt import Prompt
-from rich.panel import Panel
-from rich.text import Text
+from agentLoop.session_serializer import SessionSerializer
+from agentLoop.graph_validator import GraphValidator
+from utils.utils import log_step, log_error
+import pdb
 
 class ExecutionContextManager:
     def __init__(self, plan_graph: dict, session_id: str = None, original_query: str = None, file_manifest: list = None, debug_mode: bool = False):
-        # 🎯 Build NetworkX graph with ALL data
+        # Build NetworkX graph
         self.plan_graph = nx.DiGraph()
         
-        # Store session metadata in graph attributes
+        # Store metadata
         self.plan_graph.graph['session_id'] = session_id or str(int(time.time()))[-8:]
         self.plan_graph.graph['original_query'] = original_query
         self.plan_graph.graph['file_manifest'] = file_manifest or []
         self.plan_graph.graph['created_at'] = datetime.utcnow().isoformat()
         self.plan_graph.graph['status'] = 'running'
-        self.plan_graph.graph['globals_schema'] = {}
+        self.plan_graph.graph['output_chain'] = {}  # SIMPLE: Store raw outputs
         
         # Add ROOT node
-        self.plan_graph.add_node("ROOT",
-            description="Initial Query",
-            agent="System", 
-            status='completed',
-            output=None,
-            error=None,
-            cost=0.0,
-            start_time=None,
-            end_time=None,
-            execution_time=0.0
-        )
+        self.plan_graph.add_node("ROOT", description="Initial Query", agent="System", status='completed')
 
         # Build plan DAG
         for node in plan_graph.get("nodes", []):
-            self.plan_graph.add_node(node["id"], 
-                **node,
-                status='pending',
-                output=None,
-                error=None,
-                cost=0.0,
-                start_time=None,
-                end_time=None,
-                execution_time=0.0
-            )
+            self.plan_graph.add_node(node["id"], **node, 
+                status='pending', output=None, error=None, cost=0.0,
+                start_time=None, end_time=None, execution_time=0.0)
             
         for edge in plan_graph.get("edges", []):
             self.plan_graph.add_edge(edge["source"], edge["target"])
 
+        # Validate graph
+        validator = GraphValidator()
+        validation_results = validator.validate_execution_graph(self.plan_graph, verbose=not debug_mode)
+        if not validation_results["is_valid"]:
+            raise ValueError(f"Invalid execution graph: {'; '.join(validation_results['errors'])}")
+        
+        self.plan_graph.graph['validation_results'] = validation_results
         self.debug_mode = debug_mode
-        self._live_display = None
 
     def get_ready_steps(self):
-        """Return all steps whose dependencies are complete and not yet run."""
-        ready = []
+        """Return steps ready to run"""
+        try:
+            topo_order = list(nx.topological_sort(self.plan_graph))
+            return [node for node in topo_order 
+                    if node != "ROOT" and 
+                    self.plan_graph.nodes[node]['status'] == 'pending' and
+                    all(self.plan_graph.nodes[pred]['status'] == 'completed' 
+                       for pred in self.plan_graph.predecessors(node))]
+        except nx.NetworkXError:
+            return []
+
+    def get_inputs(self, reads):
+        """SIMPLE: Just pass previous outputs - NO COMPLEX EXTRACTION!"""
+        inputs = {}
+        output_chain = self.plan_graph.graph['output_chain']
         
-        for node_id in self.plan_graph.nodes:
-            node_data = self.plan_graph.nodes[node_id]
-            
-            if node_id == "ROOT":
-                continue
-                
-            status = node_data.get('status', 'pending')
-            if status in ['completed', 'failed', 'running']:
-                continue
-                
-            # Check if all dependencies are complete
-            predecessors = list(self.plan_graph.predecessors(node_id))
-            all_deps_complete = all(
-                self.plan_graph.nodes[p].get('status', 'pending') == 'completed'
-                for p in predecessors
-            )
-                
-            if all_deps_complete:
-                ready.append(node_id)
+        for step_id in reads:
+            if step_id in output_chain:
+                inputs[step_id] = output_chain[step_id]  # Direct output passing!
+            else:
+                log_step(f"⚠️  Missing dependency: '{step_id}' not found", symbol="❓")
         
-        return ready
+        return inputs
 
     def mark_running(self, step_id):
         """Mark step as running"""
@@ -90,289 +78,144 @@ class ExecutionContextManager:
         self._auto_save()
 
     def _has_executable_code(self, output):
-        """Universal detection of executable code patterns"""
+        """Check if output contains executable code"""
         if not isinstance(output, dict):
             return False
-        
-        return (
-            "code_variants" in output or
-            any(k.startswith("CODE_") for k in output.keys()) or
-            any(key in output for key in ["tool_calls", "schedule_tool", "browser_commands", "python_code"])
-        )
-    
-    def _extract_executable_code(self, output):
-        """Extract executable code"""
-        code_to_execute = {}
-        
-        if "code_variants" in output:
-            for key, code in output["code_variants"].items():
-                if isinstance(code, str):
-                    code_to_execute[key] = code.strip()
-        
-        return code_to_execute
+        return ("files" in output or "code_variants" in output or 
+                any(k.startswith("CODE_") for k in output.keys()) or
+                any(key in output for key in ["tool_calls", "schedule_tool", "browser_commands", "python_code"]))
     
     async def _auto_execute_code(self, step_id, output):
-        """Execute code with COMPLETE variable injection"""
-        code_to_execute = self._extract_executable_code(output)
-        
-        if not code_to_execute:
-            return {"status": "error", "error": "No executable code found"}
-        
-        # Get node data for context
+        """Execute code - ESSENTIAL functionality"""
         node_data = self.plan_graph.nodes[step_id]
         reads = node_data.get("reads", [])
         
-        # Get globals_schema for injection
-        globals_schema = self.plan_graph.graph['globals_schema']
-        
-        for code_key, code in code_to_execute.items():
-            try:
-                # INJECT ALL AVAILABLE VARIABLES
-                globals_injection = ""
-                
-                # 1. Inject ALL globals_schema variables
-                for var_name, var_value in globals_schema.items():
-                    globals_injection += f'{var_name} = {repr(var_value)}\n'
-                
-                # 2. Inject agent's own output variables
-                for var_name, var_value in output.items():
-                    if var_name not in ['code_variants', 'call_self', 'cost', 'input_tokens', 'output_tokens', 'execution_result', 'execution_status', 'execution_error', 'execution_time', 'executed_variant']:
-                        globals_injection += f'{var_name} = {repr(var_value)}\n'
-                
-                # 3. Create convenience variables for reads
-                reads_data = {}
-                for read_key in reads:
-                    if read_key in globals_schema:
-                        reads_data[read_key] = globals_schema[read_key]
-                
-                globals_injection += f'reads_data = {repr(reads_data)}\n'
-                
-                enhanced_code = globals_injection + code
-                
-                result = await run_user_code(
-                    enhanced_code,
-                    self.multi_mcp if hasattr(self, 'multi_mcp') else None,
-                    self.plan_graph.graph['session_id']
-                )
-                
-                if result.get("status") == "success":
-                    result["executed_variant"] = code_key
-                    return result
-                
-            except Exception as e:
-                continue
-        
-        return {"status": "error", "error": "All code variants failed"}
-    
-    def _merge_execution_results(self, original_output, execution_result):
-        """Merge execution results into agent output"""
-        if not isinstance(original_output, dict):
-            return original_output
-        
-        enhanced_output = original_output.copy()
-        enhanced_output["execution_result"] = execution_result.get("result")
-        enhanced_output["execution_status"] = execution_result.get("status")
-        enhanced_output["execution_error"] = execution_result.get("error") 
-        enhanced_output["execution_time"] = execution_result.get("execution_time")
-        enhanced_output["executed_variant"] = execution_result.get("executed_variant")
-        
-        # Merge execution results directly
-        if execution_result.get("status") == "success":
-            result_data = execution_result.get("result", {})
-            if isinstance(result_data, dict):
-                for key, value in result_data.items():
-                    if key not in enhanced_output:
-                        enhanced_output[key] = value
-        
-        return enhanced_output
-    
-    def _is_clarification_request(self, agent_type, output):
-        """Check if agent output requires user interaction"""
-        return (
-            agent_type == "ClarificationAgent" and 
-            isinstance(output, dict) and
-            "clarificationMessage" in output
-        )
-    
-    def set_live_display(self, live_display):
-        """Set reference to Live display for pausing during user interaction"""
-        self._live_display = live_display
-    
-    def _handle_user_interaction_rich(self, clarification_output):
-        """Handle user interaction with Rich prompts"""
-        message = clarification_output.get("clarificationMessage", "")
-        options = clarification_output.get("options", [])
-        
-        # Pause Live display during user interaction
-        live_was_running = False
-        if self._live_display and self._live_display._live_render.is_started:
-            self._live_display.stop()
-            live_was_running = True
-        
+        # Get input data for execution context
+        reads_data = {}
+        output_chain = self.plan_graph.graph['output_chain']
+        for read_key in reads:
+            if read_key in output_chain:
+                reads_data[read_key] = output_chain[read_key]
+
         try:
-            console = Console()
-            console.clear()
-            console.print(Panel(
-                Text(message, style="bold white"),
-                title="🤔 User Input Required",
-                border_style="yellow",
-                padding=(1, 2)
-            ))
+            result = await run_user_code(
+                output_data=output,
+                multi_mcp=getattr(self, 'multi_mcp', None),
+                session_id=self.plan_graph.graph['session_id'],
+                inputs=reads_data  # ONLY pass inputs - no globals_schema
+            )
             
-            if options:
-                console.print("\n[bold cyan]Available Options:[/bold cyan]")
-                for i, option in enumerate(options, 1):
-                    console.print(f"  [bold white]{i}.[/bold white] {option}")
-                
-                choices = [str(i) for i in range(1, len(options) + 1)]
-                choice = Prompt.ask(
-                    "\n[bold green]Select option[/bold green]",
-                    choices=choices,
-                    default="1",
-                    show_choices=False
-                )
-                
-                selected_option = options[int(choice) - 1]
-                console.print(f"[dim]✓ Selected: {selected_option}[/dim]")
-                return selected_option
-            else:
-                response = Prompt.ask("\n[bold green]Your response[/bold green]")
-                console.print(f"[dim]✓ Response: {response}[/dim]")
-                return response
-                
-        finally:
-            if live_was_running and self._live_display:
-                self._live_display.start()
-    
+            # 🚨 PRINT EXECUTOR RESULT HERE
+            print(f"\n🚨 EXECUTOR RESULT for {step_id}:")
+            print(f"Status: {result.get('status', 'NO_STATUS')}")
+            print(f"Result: {result.get('result', 'NO_RESULT')}")
+            print(f"Full executor response: {result}")
+            print("=" * 80)
+            
+            node_data["execution_result"] = result
+            return result
+        except Exception as e:
+            error_msg = f"Code execution failed: {str(e)}"
+            log_error(error_msg)
+            return {"status": "failed", "error": error_msg}
+
     async def mark_done(self, step_id, output=None, cost=None, input_tokens=None, output_tokens=None):
-        """Mark step as completed with COMPLETE extraction logic"""
-        node_data = self.plan_graph.nodes[step_id]
-        agent_type = node_data.get('agent', '')
-        writes = node_data.get("writes", [])
+        """SIMPLE: Store output directly - NO COMPLEX EXTRACTION!"""
         
-        # Extract cost data
-        if output and isinstance(output, dict):
-            cost = cost or output.get('cost', 0.0)
-            input_tokens = input_tokens or output.get('input_tokens', 0)
-            output_tokens = output_tokens or output.get('output_tokens', 0)
-        
-        # USER INTERACTION CHECK
-        if self._is_clarification_request(agent_type, output):
-            try:
-                user_response = self._handle_user_interaction_rich(output)
-                writes_to = output.get("writes_to", "user_response")
-                self.plan_graph.graph['globals_schema'][writes_to] = user_response
-                
-                output = output.copy()
-                output["user_response"] = user_response
-                output["interaction_completed"] = True
-                print(f"✅ User input captured: {writes_to} = '{user_response}'")
-                
-            except Exception as e:
-                print(f"❌ User interaction failed: {e}")
-        
-        # CODE EXECUTION CHECK
+        # Execute code if present
+        final_output = output
         execution_result = None
-        if self._has_executable_code(output):
-            try:
-                execution_result = await self._auto_execute_code(step_id, output)
-                output = self._merge_execution_results(output, execution_result)
-            except Exception as e:
-                print(f"❌ Code execution failed: {e}")
         
-        # EXTRACTION LOGIC - Handle both code execution results AND direct agent outputs
-        globals_schema = self.plan_graph.graph['globals_schema']
-        
-        if writes:
-            for write_key in writes:
-                extracted = False
+        if output and self._has_executable_code(output):
+            log_step(f"🔧 Executing code for {step_id}", symbol="⚙️")
+            execution_result = await self._auto_execute_code(step_id, output)
+            
+            # Merge execution results properly
+            if isinstance(output, dict) and execution_result.get("status") == "success":
+                final_output = output.copy()
+                final_output["execution_result"] = execution_result
                 
-                # Strategy 1: Extract from code execution results (RetrieverAgent, CoderAgent)
-                if execution_result and execution_result.get("status") == "success":
-                    result_data = execution_result.get("result", {})
-                    
-                    if write_key in result_data:
-                        globals_schema[write_key] = result_data[write_key]
-                        print(f"✅ Extracted {write_key} = {result_data[write_key]}")
-                        extracted = True
-                    elif len(result_data) == 1 and len(writes) == 1:
-                        key, value = next(iter(result_data.items()))
-                        globals_schema[write_key] = value
-                        print(f"✅ Extracted {write_key} = {value} (from {key})")
-                        extracted = True
+                # FIXED: Extract actual data from execution result
+                if execution_result.get("result"):
+                    # If result is a dict, merge it
+                    if isinstance(execution_result["result"], dict):
+                        final_output.update(execution_result["result"])
+                    else:
+                        # If result is not a dict, store it as 'data'
+                        final_output["data"] = execution_result["result"]
                 
-                # Strategy 2: Extract from direct agent output (ThinkerAgent, DistillerAgent, FormatterAgent)
-                if not extracted and output and isinstance(output, dict):
-                    if write_key in output:
-                        globals_schema[write_key] = output[write_key]
-                        print(f"✅ Extracted {write_key} = {output[write_key]} (direct)")
-                        extracted = True
-                
-                # Strategy 3: Emergency fallback - try to find any matching data
-                if not extracted:
-                    print(f"⚠️  Could not extract {write_key}")
-                    # Set empty placeholder to prevent downstream errors
-                    globals_schema[write_key] = []
+                # Also include any tool outputs or files
+                if execution_result.get("created_files"):
+                    final_output["created_files"] = execution_result["created_files"]
         
-        # Store results
-        node_data['status'] = 'completed'
-        node_data['end_time'] = datetime.utcnow().isoformat()
-        node_data['output'] = output
-        node_data['cost'] = cost or 0.0
-        node_data['input_tokens'] = input_tokens or 0
-        node_data['output_tokens'] = output_tokens or 0
-        node_data['total_tokens'] = (input_tokens or 0) + (output_tokens or 0)
+        # SIMPLE: Store the output directly in chain
+        self.plan_graph.graph['output_chain'][step_id] = final_output
         
-        # Calculate execution time
-        if 'start_time' in node_data and node_data['start_time']:
+        # Update node status
+        node_data = self.plan_graph.nodes[step_id]
+        node_data.update({
+            'status': 'completed',
+            'output': final_output,
+            'cost': cost or 0.0,
+            'input_tokens': input_tokens or 0,
+            'output_tokens': output_tokens or 0,
+            'end_time': datetime.utcnow().isoformat(),
+            'execution_result': execution_result  # ← FIXED: Store execution result in node
+        })
+        
+        if node_data['start_time']:
             start = datetime.fromisoformat(node_data['start_time'])
             end = datetime.fromisoformat(node_data['end_time'])
             node_data['execution_time'] = (end - start).total_seconds()
         
-        print(f"✅ {step_id} completed successfully")
+        # 🔍 DEBUG: Check for empty output and trigger breakpoint
+        if isinstance(final_output, dict):
+            is_empty = (
+                not final_output or 
+                final_output == {} or
+                all(not v for k, v in final_output.items() if k not in ["call_self", "reasoning", "execution_result"])
+            )
+            
+            if is_empty:
+                print(f"\n🚨 DEBUG: {step_id} has EMPTY output after execution!")
+                print(f"   Original output: {output}")
+                print(f"   Execution result: {execution_result}")
+                print(f"   Final output: {final_output}")
+                print(f"   Node data: {node_data}")
+                print(f"   Output chain: {self.plan_graph.graph['output_chain'].get(step_id, 'NOT_FOUND')}")
+                print(f"   Starting PDB debugger...")
+
+        log_step(f"✅ {step_id} completed - output stored in chain", symbol="📦")
         self._auto_save()
 
     def mark_failed(self, step_id, error=None):
         """Mark step as failed"""
         node_data = self.plan_graph.nodes[step_id]
-        node_data['status'] = 'failed'
-        node_data['end_time'] = datetime.utcnow().isoformat()
-        node_data['error'] = str(error) if error else None
+        node_data.update({
+            'status': 'failed',
+            'end_time': datetime.utcnow().isoformat(),
+            'error': str(error) if error else None
+        })
         
         if node_data['start_time']:
             start = datetime.fromisoformat(node_data['start_time'])
             end = datetime.fromisoformat(node_data['end_time'])
             node_data['execution_time'] = (end - start).total_seconds()
             
+        log_error(f"❌ {step_id} failed: {error}")
         self._auto_save()
 
     def get_step_data(self, step_id):
-        """Get all step data from graph"""
+        """Get step data"""
         return self.plan_graph.nodes[step_id]
 
-    def get_inputs(self, reads):
-        """Get input data from graph globals_schema"""
-        inputs = {}
-        globals_schema = self.plan_graph.graph['globals_schema']
-        
-        for read_key in reads:
-            if read_key in globals_schema:
-                inputs[read_key] = globals_schema[read_key]
-            else:
-                print(f"⚠️  Missing dependency: '{read_key}' not found in globals_schema")
-                print(f"📋 Available keys: {list(globals_schema.keys())}")
-                
-        return inputs
-
     def all_done(self):
-        """Check if all steps are completed or failed"""
-        return all(
-            self.plan_graph.nodes[node_id]['status'] in ['completed', 'failed']
-            for node_id in self.plan_graph.nodes
-        )
+        """Check if execution is complete"""
+        return all(self.plan_graph.nodes[node_id]['status'] in ['completed', 'failed']
+                  for node_id in self.plan_graph.nodes if node_id != "ROOT")
 
     def get_execution_summary(self):
-        """Get execution summary with cost and token breakdown"""
+        """Get execution summary"""
         completed = sum(1 for node_id in self.plan_graph.nodes 
                        if node_id != "ROOT" and 
                        self.plan_graph.nodes[node_id].get('status') == 'completed')
@@ -381,47 +224,16 @@ class ExecutionContextManager:
                     self.plan_graph.nodes[node_id].get('status') == 'failed')
         total = len(self.plan_graph.nodes) - 1
         
-        # Calculate costs
-        total_cost = 0.0
-        total_input_tokens = 0
-        total_output_tokens = 0
-        cost_breakdown = {}
+        # Calculate costs and tokens
+        total_cost = sum(self.plan_graph.nodes[node_id].get('cost', 0.0) 
+                        for node_id in self.plan_graph.nodes if node_id != "ROOT")
         
-        for node_id in self.plan_graph.nodes:
-            if node_id != "ROOT":
-                node_data = self.plan_graph.nodes[node_id]
-                node_cost = node_data.get('cost', 0.0)
-                node_input_tokens = node_data.get('input_tokens', 0)
-                node_output_tokens = node_data.get('output_tokens', 0)
-                
-                if node_cost > 0:
-                    agent = node_data.get('agent', 'Unknown')
-                    cost_breakdown[f"{node_id} ({agent})"] = {
-                        "cost": node_cost,
-                        "input_tokens": node_input_tokens,
-                        "output_tokens": node_output_tokens
-                    }
-                
-                total_cost += node_cost
-                total_input_tokens += node_input_tokens
-                total_output_tokens += node_output_tokens
+        total_input_tokens = sum(self.plan_graph.nodes[node_id].get('input_tokens', 0) 
+                               for node_id in self.plan_graph.nodes if node_id != "ROOT")
         
-        # Get final outputs
-        final_outputs = {}
-        all_reads = set()
-        all_writes = set()
+        total_output_tokens = sum(self.plan_graph.nodes[node_id].get('output_tokens', 0) 
+                                for node_id in self.plan_graph.nodes if node_id != "ROOT")
         
-        for node_id in self.plan_graph.nodes:
-            node_data = self.plan_graph.nodes[node_id]
-            all_reads.update(node_data.get("reads", []))
-            all_writes.update(node_data.get("writes", []))
-        
-        final_write_keys = all_writes - all_reads
-        globals_schema = self.plan_graph.graph['globals_schema']
-        for key in final_write_keys:
-            if key in globals_schema:
-                final_outputs[key] = globals_schema[key]
-
         return {
             "session_id": self.plan_graph.graph['session_id'],
             "original_query": self.plan_graph.graph['original_query'],
@@ -431,52 +243,37 @@ class ExecutionContextManager:
             "total_cost": total_cost,
             "total_input_tokens": total_input_tokens,
             "total_output_tokens": total_output_tokens,
-            "total_tokens": total_input_tokens + total_output_tokens,
-            "cost_breakdown": cost_breakdown,
-            "final_outputs": final_outputs,
-            "globals_schema": globals_schema
+            "output_chain": self.plan_graph.graph['output_chain']
         }
 
-    def set_file_profiles(self, file_profiles):
-        """Store file profiles in graph attributes"""
-        self.plan_graph.graph['file_profiles'] = file_profiles
-
     def set_multi_mcp(self, multi_mcp):
-        """Set multi_mcp reference for code execution"""
+        """Set multi_mcp reference"""
         self.multi_mcp = multi_mcp
 
     def _auto_save(self):
-        """Auto-save graph to disk"""
-        if self.debug_mode:
-            return
-        try:
-            self._save_session()
-        except Exception as e:
-            print(f"⚠️  Auto-save failed: {e}")
+        """Auto-save session"""
+        if not self.debug_mode:
+            try:
+                SessionSerializer.save_session(self.plan_graph, session_type="regular")
+            except Exception as e:
+                log_error(f"Auto-save failed: {e}")
 
-    def _save_session(self):
-        """Save the NetworkX graph as session"""
-        base_dir = Path("memory/session_summaries_index")
-        today = datetime.now()
-        date_dir = base_dir / str(today.year) / f"{today.month:02d}" / f"{today.day:02d}"
-        date_dir.mkdir(parents=True, exist_ok=True)
-        
-        session_id = self.plan_graph.graph['session_id']
-        session_file = date_dir / f"session_{session_id}.json"
-        
-        graph_data = nx.node_link_data(self.plan_graph)
-        
-        with open(session_file, 'w', encoding='utf-8') as f:
-            json.dump(graph_data, f, indent=2, default=str, ensure_ascii=False)
+    def get_session_data(self):
+        """Get session data for analysis - ESSENTIAL for output_analyzer"""
+        return {
+            "session_id": self.plan_graph.graph['session_id'],
+            "output_chain": self.plan_graph.graph['output_chain'],
+            "nodes": dict(self.plan_graph.nodes(data=True)),
+            "links": list(self.plan_graph.edges()),
+            "original_query": self.plan_graph.graph.get('original_query', ''),
+            "created_at": self.plan_graph.graph.get('created_at', ''),
+            "execution_summary": self.get_execution_summary()
+        }
 
     @classmethod
     def load_session(cls, session_file: Path, debug_mode: bool = False):
-        """Load a NetworkX graph session from disk"""
-        with open(session_file, 'r', encoding='utf-8') as f:
-            graph_data = json.load(f)
-        
-        plan_graph = nx.node_link_graph(graph_data, edges="links")
-        
+        """Load session from disk"""
+        plan_graph = SessionSerializer.load_session(session_file)
         context = cls.__new__(cls)
         context.plan_graph = plan_graph
         context.debug_mode = debug_mode

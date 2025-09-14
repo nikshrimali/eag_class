@@ -7,8 +7,12 @@ class JsonParsingError(Exception):
 
 def extract_json_block_fenced(text: str) -> str | None:
     """Extracts the content of a ```json fenced code block."""
-    match = re.search(r"(?i)```json\s*(\{.*?\})\s*```", text, re.DOTALL)
-    return match.group(1) if match else None
+    match = re.search(r"(?i)```json\s*(\{.*\})\s*```", text, re.DOTALL)
+    if match:
+        potential_json = match.group(1)
+        if potential_json.count('{') == potential_json.count('}'):
+            return potential_json
+    return None
 
 def extract_json_block_balanced(text: str) -> str | None:
     """Finds the largest balanced JSON-looking block from first '{' to last '}'."""

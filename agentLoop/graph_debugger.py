@@ -18,6 +18,7 @@ import shlex
 import yaml
 import networkx as nx
 
+
 # Add parent directory to path so we can import modules
 sys.path.append(str(Path(__file__).parent.parent))
 
@@ -25,6 +26,8 @@ sys.path.append(str(Path(__file__).parent.parent))
 try:
     from agentLoop.contextManager import ExecutionContextManager
     from agentLoop.agents import AgentRunner
+    from agentLoop.session_serializer import SessionSerializer
+    from agentLoop.graph_validator import GraphValidator
     HAS_AGENT_LOOP = True
 except ImportError as e:
     print(f"❌ Cannot import agentLoop modules: {e}")
@@ -82,23 +85,32 @@ class GraphDebugger:
                 self.console.print(f"❌ Session file not found: {session_path}")
                 return False
                 
-            self.original_session_file = Path(session_path)  # �� Remember original
-            self.context = ExecutionContextManager.load_session(session_file, debug_mode=True)
+            self.original_session_file = Path(session_path)
+            
+            # Use centralized loading
+            plan_graph = SessionSerializer.load_session(session_file)
+            
+            # Create context with loaded graph
+            from agentLoop.contextManager import ExecutionContextManager
+            self.context = ExecutionContextManager.__new__(ExecutionContextManager)
+            self.context.plan_graph = plan_graph
+            self.context.debug_mode = True
+            self.context.log_messages = []
             
             # 🔧 CRITICAL FIX: Change session ID to avoid overwriting
             original_session_id = self.context.plan_graph.graph['session_id']
             debug_session_id = f"{original_session_id}_debug_{datetime.now().strftime('%H%M%S')}"
             self.context.plan_graph.graph['session_id'] = debug_session_id
             
-            # Display session info
-            graph_info = self.context.plan_graph.graph
+            # Display session info using centralized method
+            session_info = SessionSerializer.get_session_info(self.context.plan_graph)
             mode_info = " (READ-ONLY)" if self.read_only else ""
             
             self.console.print(Panel(
-                f"📋 Session: {graph_info['session_id']}\n"
-                f"🕐 Created: {graph_info['created_at']}\n"
-                f"📝 Query: {graph_info['original_query']}\n"
-                f"🎯 Nodes: {len(self.context.plan_graph.nodes)} total{mode_info}",
+                f"📋 Session: {session_info['session_id']}\n"
+                f"🕐 Created: {session_info['created_at']}\n"
+                f"📝 Query: {session_info['original_query']}\n"
+                f"🎯 Nodes: {session_info['node_count']} total{mode_info}",
                 title="🔄 Session Loaded",
                 border_style="green"
             ))
@@ -189,9 +201,9 @@ class GraphDebugger:
             output_json = json.dumps(node_data['output'], indent=2)
             self.console.print(Syntax(output_json, "json", theme="monokai", line_numbers=True))
         
-        # Show globals_schema keys for debugging
-        globals_keys = list(self.context.plan_graph.graph.get('globals_schema', {}).keys())
-        self.console.print(f"\n🌐 All globals_schema keys: {globals_keys}")
+        # Show output_chain keys for debugging  
+        output_chain_keys = list(self.context.plan_graph.graph.get('output_chain', {}).keys())
+        self.console.print(f"\n🔗 All output_chain keys: {output_chain_keys}")
     
     def _save_debug_data(self, node_id: str, inputs: Dict, outputs: List[Dict]):
         """Save exact input/output to temp.json for detailed analysis"""
@@ -232,7 +244,7 @@ class GraphDebugger:
         # Store old output for comparison
         old_output = node_data.get('output')
         
-        # Get inputs from existing globals_schema
+        # Get inputs from existing output_chain
         inputs = self.context.get_inputs(node_data.get("reads", []))
         
         self.console.print(Panel(
@@ -246,10 +258,10 @@ class GraphDebugger:
         node_data['status'] = 'pending'
         node_data['output'] = None
         
-        # 🔧 SPECIAL HANDLING FOR FORMATTERAGENT - Send ALL globals_schema
+        # 🔧 SPECIAL HANDLING FOR FORMATTERAGENT - Send ALL output_chain data
         if node_data["agent"] == "FormatterAgent":
             # Send ALL gathered information to FormatterAgent
-            all_globals = self.context.plan_graph.graph['globals_schema'].copy()
+            all_outputs = self.context.plan_graph.graph['output_chain'].copy()
             
             agent_input = {
                 "step_id": node_id,
@@ -257,7 +269,7 @@ class GraphDebugger:
                 "reads": node_data.get("reads", []),
                 "writes": node_data.get("writes", []),
                 "inputs": inputs,  # Specific inputs planner requested
-                "all_globals_schema": all_globals,  # ✅ ALL gathered information
+                "all_outputs": all_outputs,  # ✅ ALL gathered information from output_chain
                 "original_query": self.context.plan_graph.graph['original_query'],
                 "session_context": {
                     "session_id": self.context.plan_graph.graph['session_id'],
@@ -374,27 +386,27 @@ class GraphDebugger:
         
         self.console.print(Columns([old_panel, new_panel]))
     
-    def show_globals_schema(self, filter_key: Optional[str] = None):
-        """Show current globals_schema (optionally filtered)"""
+    def show_output_chain(self, filter_key: Optional[str] = None):
+        """Show current output_chain (optionally filtered)"""
         if not self.context:
             self.console.print("❌ No session loaded")
             return
             
-        globals_schema = self.context.plan_graph.graph.get('globals_schema', {})
+        output_chain = self.context.plan_graph.graph.get('output_chain', {})
         
         if filter_key:
-            if filter_key in globals_schema:
-                filtered_data = {filter_key: globals_schema[filter_key]}
-                self.console.print(f"🎯 Filtered globals_schema['{filter_key}']:")
-                self.console.print(Syntax(json.dumps(filtered_data, indent=2), "json", theme="monokai"))
+            if filter_key in output_chain:
+                filtered_data = {filter_key: output_chain[filter_key]}
+                self.console.print(f"🎯 Filtered output_chain['{filter_key}']:")
+                self.console.print(Syntax(json.dumps(filtered_data, indent=2, default=str), "json", theme="monokai"))
             else:
-                self.console.print(f"❌ Key '{filter_key}' not found in globals_schema")
-                self.console.print(f"Available keys: {list(globals_schema.keys())}")
+                self.console.print(f"❌ Key '{filter_key}' not found in output_chain")
+                self.console.print(f"Available keys: {list(output_chain.keys())}")
         else:
-            self.console.print("🌐 Current globals_schema:")
-            self.console.print(f"📊 Total keys: {len(globals_schema)}")
-            for key in globals_schema.keys():
-                self.console.print(f"  📄 {key}")
+            self.console.print("🔗 Current output_chain:")
+            self.console.print(f"📊 Total steps: {len(output_chain)}")
+            for step_id in output_chain.keys():
+                self.console.print(f"  📄 {step_id}")
     
     def save_session(self, output_path: Optional[str] = None):
         """Save current session state to file"""
@@ -402,20 +414,49 @@ class GraphDebugger:
             self.console.print("❌ No session loaded")
             return
             
-        if not output_path:
-            original_id = self.original_session_file.stem.replace('session_', '') if self.original_session_file else 'unknown'
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_path = f"memory/debug_session_{original_id}_{timestamp}.json"
-        
-        # Save to debug file, not original
-        debug_file = Path(output_path)
-        debug_file.parent.mkdir(parents=True, exist_ok=True)
-        
-        graph_data = nx.node_link_data(self.context.plan_graph)
-        with open(debug_file, 'w', encoding='utf-8') as f:
-            json.dump(graph_data, f, indent=2, default=str, ensure_ascii=False)
+        try:
+            session_file = SessionSerializer.save_session(
+                self.context.plan_graph, 
+                session_type="debug",
+                output_path=output_path,
+                original_session_file=self.original_session_file
+            )
+            self.console.print(f"💾 Debug session saved to {session_file}")
+        except Exception as e:
+            self.console.print(f"❌ Save failed: {e}")
+
+    def analyze_graph(self):
+        """Analyze graph structure and dependencies"""
+        if not self.context:
+            self.console.print("❌ No session loaded")
+            return
             
-        self.console.print(f"💾 Debug session saved to {debug_file}")
+        validator = GraphValidator(self.console)
+        
+        # Re-validate current state
+        self.console.print("🔍 **CURRENT GRAPH VALIDATION:**")
+        validation_results = validator.validate_execution_graph(self.context.plan_graph, verbose=True)
+        
+        # Critical path analysis
+        self.console.print("\n📈 **CRITICAL PATH ANALYSIS:**")
+        critical_path_info = validator.analyze_critical_path(self.context.plan_graph)
+        
+        if "error" in critical_path_info:
+            self.console.print(f"❌ {critical_path_info['error']}")
+        else:
+            self.console.print(f"🎯 Critical Path: {' → '.join(critical_path_info['critical_path'])}")
+            self.console.print(f"📏 Path Length: {critical_path_info['path_length']} steps")
+            self.console.print(f"⚡ Parallel Opportunities: {critical_path_info['parallel_opportunities']} nodes can run in parallel")
+        
+        # Blocked nodes analysis
+        self.console.print("\n🚫 **BLOCKED NODES ANALYSIS:**")
+        blocked_nodes = validator.find_blocked_nodes(self.context.plan_graph)
+        
+        if blocked_nodes:
+            for node, failed_deps in blocked_nodes.items():
+                self.console.print(f"❌ {node} blocked by failed dependencies: {failed_deps}")
+        else:
+            self.console.print("✅ No nodes are blocked by failed dependencies")
 
 
 # CLI Interface for interactive debugging
@@ -431,9 +472,10 @@ class GraphDebuggerCLI:
             "Commands:\n"
             "  load <session_file>     - Load a session\n"
             "  status                  - Show graph status\n"
+            "  analyze                 - Analyze graph structure & dependencies\n"
             "  node <node_id>          - Show node details\n"
             "  replay <node_id>        - Replay a specific node (if MCP available)\n"
-            "  globals [key]           - Show globals_schema\n"
+            "  outputs [key]           - Show output_chain\n"
             "  save [path]             - Save current session\n"
             "  exit                    - Exit debugger",
             title="🚀 Graph Debugger",
@@ -480,6 +522,9 @@ class GraphDebuggerCLI:
                 elif cmd == "status":
                     self.debugger.show_graph_status()
                     
+                elif cmd == "analyze":
+                    self.debugger.analyze_graph()
+                    
                 elif cmd == "node":
                     if len(command) < 2:
                         self.console.print("❌ Usage: node <node_id>")
@@ -492,9 +537,9 @@ class GraphDebuggerCLI:
                         continue
                     await self.debugger.replay_node(command[1])
                     
-                elif cmd == "globals":
+                elif cmd == "outputs":
                     filter_key = command[1] if len(command) > 1 else None
-                    self.debugger.show_globals_schema(filter_key)
+                    self.debugger.show_output_chain(filter_key)
                     
                 elif cmd == "save":
                     output_path = command[1] if len(command) > 1 else None
@@ -546,7 +591,7 @@ async def inspect_session(session_file: str):
     if await debugger.load_session(session_file):
         debugger.show_graph_status()
         print("\n" + "="*60)
-        debugger.show_globals_schema()
+        debugger.show_output_chain()
 
 
 # Main entry point
@@ -575,7 +620,7 @@ if __name__ == "__main__":
 # uv run agentLoop/graph_debugger.py memory/session_summaries_index/2025/06/27/session_51008030.json T009
 # uv run agentLoop/graph_debugger.py
 # 🔧 debugger> load memory/session_summaries_index/2025/06/26/session_XXXXX.json
-# 🔧 debugger> globals
+# 🔧 debugger> outputs
 # 🔧 debugger> load memory/session_summaries_index/2025/06/26/session_XXXXX.json
 # 🔧 debugger> status
 # 🔧 debugger> replay T012

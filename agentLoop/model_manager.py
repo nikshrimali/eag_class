@@ -108,3 +108,17 @@ class ModelManager:
                     return result["response"].strip()
         except Exception as e:
             raise RuntimeError(f"Ollama generation failed: {str(e)}")
+
+    async def generate_text_with_usage(self, prompt):
+        """Generate text and return usage metadata"""
+        response = await self.generate_text(prompt)
+        
+        # Calculate usage (implement based on your model's API)
+        usage_metadata = {
+            "cost": self._calculate_cost(prompt, response),
+            "input_tokens": self._count_tokens(prompt),
+            "output_tokens": self._count_tokens(response),
+            "total_tokens": self._count_tokens(prompt) + self._count_tokens(response)
+        }
+        
+        return response, usage_metadata

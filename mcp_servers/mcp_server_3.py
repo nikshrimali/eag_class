@@ -107,104 +107,104 @@ async def search_web_with_text_content(input: SearchInput, ctx: Context) -> dict
 
 
 # Duckduck not responding? Check this: https://html.duckduckgo.com/html?q=Model+Context+Protocol
-@mcp.tool()
-async def fetch_search_urls(input: SearchInput, ctx: Context) -> URLListOutput:
-    """Get top website URLs for your search query. Just get's the URL's not the contents"""
+# @mcp.tool()
+# async def fetch_search_urls(input: SearchInput, ctx: Context) -> URLListOutput:
+#     """Get top website URLs for your search query. Just get's the URL's not the contents"""
 
-    try:
-        urls = await smart_search(input.query, input.max_results)
-        return URLListOutput(result=urls)
-    except Exception as e:
-        traceback.print_exc(file=sys.stderr)
-        return URLListOutput(result=[f"[error] {str(e)}"])
-
-
-@mcp.tool()
-async def webpage_url_to_raw_text(url: str) -> dict:
-    """Extract readable text from a webpage"""
-    try:
-        result = await asyncio.wait_for(smart_web_extract(url), timeout=25)
-        return {
-            "content": [
-                TextContent(
-                    type="text",
-                    text=f"[{result.get('best_text_source', '')}] " + result.get("best_text", "")[:8000]
-                )
-            ]
-        }
-    except asyncio.TimeoutError:
-        return {
-            "content": [
-                TextContent(
-                    type="text",
-                    text="[error] Timed out while extracting web content"
-                )
-            ]
-        }
+#     try:
+#         urls = await smart_search(input.query, input.max_results)
+#         return URLListOutput(result=urls)
+#     except Exception as e:
+#         traceback.print_exc(file=sys.stderr)
+#         return URLListOutput(result=[f"[error] {str(e)}"])
 
 
-@mcp.tool()
-async def webpage_url_to_llm_summary(input: SummaryInput, ctx: Context) -> dict:
-    """Summarize the webpage using a custom prompt if provided, otherwise fallback to default."""
-    try:
-        result = await asyncio.wait_for(smart_web_extract(input.url), timeout=25)
-        text = result.get("best_text", "")[:8000]
+# @mcp.tool()
+# async def webpage_url_to_raw_text(url: str) -> dict:
+#     """Extract readable text from a webpage"""
+#     try:
+#         result = await asyncio.wait_for(smart_web_extract(url), timeout=25)
+#         return {
+#             "content": [
+#                 TextContent(
+#                     type="text",
+#                     text=f"[{result.get('best_text_source', '')}] " + result.get("best_text", "")[:8000]
+#                 )
+#             ]
+#         }
+#     except asyncio.TimeoutError:
+#         return {
+#             "content": [
+#                 TextContent(
+#                     type="text",
+#                     text="[error] Timed out while extracting web content"
+#                 )
+#             ]
+#         }
 
-        if not text.strip():
-            return {
-                "content": [
-                    TextContent(
-                        type="text",
-                        text="[error] Empty or unreadable content from webpage."
-                    )
-                ]
-            }
 
-        clean_text = text.encode("utf-8", errors="replace").decode("utf-8").strip()
+# @mcp.tool()
+# async def webpage_url_to_llm_summary(input: SummaryInput, ctx: Context) -> dict:
+#     """Summarize the webpage using a custom prompt if provided, otherwise fallback to default."""
+#     try:
+#         result = await asyncio.wait_for(smart_web_extract(input.url), timeout=25)
+#         text = result.get("best_text", "")[:8000]
 
-        prompt = input.prompt or (
-            "Summarize this text as best as possible. Keep important entities and values intact. "
-            "Only reply back in summary, and not extra description."
-        )
+#         if not text.strip():
+#             return {
+#                 "content": [
+#                     TextContent(
+#                         type="text",
+#                         text="[error] Empty or unreadable content from webpage."
+#                     )
+#                 ]
+#             }
 
-        full_prompt = f"{prompt.strip()}\n\n[text below]\n{clean_text}"
+#         clean_text = text.encode("utf-8", errors="replace").decode("utf-8").strip()
 
-        response = client.models.generate_content(
-            model="gemini-2.0-flash",
-            contents=full_prompt
-        )
+#         prompt = input.prompt or (
+#             "Summarize this text as best as possible. Keep important entities and values intact. "
+#             "Only reply back in summary, and not extra description."
+#         )
 
-        raw = response.candidates[0].content.parts[0].text
-        summary = raw.encode("utf-8", errors="replace").decode("utf-8").strip()
+#         full_prompt = f"{prompt.strip()}\n\n[text below]\n{clean_text}"
 
-        return {
-            "content": [
-                TextContent(
-                    type="text",
-                    text=summary
-                )
-            ]
-        }
+#         response = client.models.generate_content(
+#             model="gemini-2.0-flash",
+#             contents=full_prompt
+#         )
 
-    except asyncio.TimeoutError:
-        return {
-            "content": [
-                TextContent(
-                    type="text",
-                    text="[error] Timed out while extracting web content."
-                )
-            ]
-        }
+#         raw = response.candidates[0].content.parts[0].text
+#         summary = raw.encode("utf-8", errors="replace").decode("utf-8").strip()
 
-    except Exception as e:
-        return {
-            "content": [
-                TextContent(
-                    type="text",
-                    text=f"[error] {str(e)}"
-                )
-            ]
-        }
+#         return {
+#             "content": [
+#                 TextContent(
+#                     type="text",
+#                     text=summary
+#                 )
+#             ]
+#         }
+
+#     except asyncio.TimeoutError:
+#         return {
+#             "content": [
+#                 TextContent(
+#                     type="text",
+#                     text="[error] Timed out while extracting web content."
+#                 )
+#             ]
+#         }
+
+#     except Exception as e:
+#         return {
+#             "content": [
+#                 TextContent(
+#                     type="text",
+#                     text=f"[error] {str(e)}"
+#                 )
+#             ]
+#         }
 
 
 def mcp_log(level: str, message: str) -> None:

@@ -6,6 +6,11 @@ from pathlib import Path
 from datetime import datetime
 from typing import Dict, Any, List, Optional
 import traceback
+import matplotlib
+from bs4 import BeautifulSoup
+import ast
+import re
+import cssutils
 
 # Simple imports for Python execution
 SAFE_BUILTINS = {
@@ -17,7 +22,9 @@ SAFE_BUILTINS = {
         'ValueError': ValueError, 'TypeError': TypeError, 'KeyError': KeyError,
         'IndexError': IndexError, 'FileNotFoundError': FileNotFoundError,
         'Exception': Exception, 'min': min, 'max': max, 'sum': sum,
-        'open': open, 'json': json, 'os': os, 'Path': Path
+        'open': open, 'json': json, 'os': os, 'Path': Path,
+        'matplotlib': matplotlib,
+        '__import__': __import__
     }
 }
 
@@ -90,7 +97,45 @@ def make_tool_proxy(tool_name: str, mcp):
         return await mcp.function_wrapper(tool_name, *args)
     return _tool_fn
 
-async def execute_python_code_variant(code: str, multi_mcp, session_id: str, globals_schema: dict = None, inputs: dict = None) -> dict:
+def create_file_utilities(session_id: str):
+    """Create file utility functions for the execution context"""
+    session_dir = Path(f"media/generated/{session_id}")
+    
+    def find_file(filename: str) -> str:
+        """Find a file in the session directory"""
+        file_path = session_dir / filename
+        if file_path.exists():
+            return str(file_path)
+        raise FileNotFoundError(f"File '{filename}' not found in session {session_id}")
+    
+    def get_session_files() -> list:
+        """Get all files in the session directory"""
+        if session_dir.exists():
+            return [str(f) for f in session_dir.iterdir() if f.is_file()]
+        return []
+    
+    def read_session_file(filename: str) -> str:
+        """Read a file from the session directory"""
+        file_path = find_file(filename)
+        with open(file_path, 'r', encoding='utf-8') as f:
+            return f.read()
+    
+    def write_session_file(filename: str, content: str) -> str:
+        """Write a file to the session directory"""
+        session_dir.mkdir(parents=True, exist_ok=True)
+        file_path = session_dir / filename
+        with open(file_path, 'w', encoding='utf-8') as f:
+            f.write(content)
+        return str(file_path)
+    
+    return {
+        'find_file': find_file,
+        'get_session_files': get_session_files,
+        'read_session_file': read_session_file,
+        'write_session_file': write_session_file
+    }
+
+async def execute_python_code_variant(code: str, multi_mcp, session_id: str, inputs: dict = None) -> dict:
     """
     Execute a single Python code variant with safety
     """
@@ -100,36 +145,41 @@ async def execute_python_code_variant(code: str, multi_mcp, session_id: str, glo
     output_dir = Path(f"media/generated/{session_id}")
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    # ✅ FIXED: Create tool proxies using function_wrapper
+    # Create tool proxies using function_wrapper
     tool_funcs = {}
     if multi_mcp:
         for tool in multi_mcp.get_all_tools():
             tool_funcs[tool.name] = make_tool_proxy(tool.name, multi_mcp)
     
     # Build safe execution context
+    file_utils = create_file_utilities(session_id)
     safe_globals = {
         **SAFE_BUILTINS,
-        **tool_funcs,  # ✅ FIXED: Spread tool functions directly
+        **tool_funcs,
+        **file_utils,
         'multi_mcp': multi_mcp,
         'session_id': session_id,
         'output_dir': str(output_dir),
-        'inputs': inputs or {},
-        'globals_schema': globals_schema or {}
+        'inputs': inputs or {}
     }
     
-    # Add globals_schema variables
-    if globals_schema:
-        safe_globals.update(globals_schema)
+    # Add input variables directly to execution context
+    if inputs:
+        safe_globals.update(inputs)
     
     try:
-        # ✅ FIXED: Need to handle async execution properly
-        import ast
+        # Handle async execution properly
         
         # Parse and transform code to handle async tool calls
         tree = ast.parse(code)
         
         # Create async wrapper function
         func_body = tree.body
+        
+        # 🚨 FIX: Add return statement for 'output' variable
+        return_stmt = ast.Return(value=ast.Name(id='output', ctx=ast.Load()))
+        func_body.append(return_stmt)
+        
         async_func = ast.AsyncFunctionDef(
             name='__async_exec',
             args=ast.arguments(
@@ -172,6 +222,12 @@ async def execute_python_code_variant(code: str, multi_mcp, session_id: str, glo
         if result is None:
             result = {k: v for k, v in local_vars.items() if not k.startswith('__')}
         
+        # 🚨 DEBUG: Print code execution result
+        print(f"\n🚨 CODE EXECUTION RESULT:")
+        print(f"Result: {result}")
+        print(f"Local vars: {[k for k in local_vars.keys() if not k.startswith('__')]}")
+        print("=" * 30)
+        
         return {
             "status": "success",
             "result": result,
@@ -189,7 +245,7 @@ async def execute_python_code_variant(code: str, multi_mcp, session_id: str, glo
             "error": f"{type(e).__name__}: {str(e)}"
         }
 
-async def execute_code_variants(code_variants: dict, multi_mcp, session_id: str, globals_schema: dict = None, inputs: dict = None) -> dict:
+async def execute_code_variants(code_variants: dict, multi_mcp, session_id: str, inputs: dict = None) -> dict:
     """
     Execute multiple code variants sequentially until one succeeds
     """
@@ -205,7 +261,10 @@ async def execute_code_variants(code_variants: dict, multi_mcp, session_id: str,
     for variant_name, code in sorted_variants:
         log_step(f"⚡ Trying {variant_name}", symbol="🔬")
         
-        result = await execute_python_code_variant(code, multi_mcp, session_id, globals_schema, inputs)
+        result = await execute_python_code_variant(code, multi_mcp, session_id, inputs)
+
+        print("HALT HERE")
+        print(result)
         
         if result["status"] == "success":
             # Success!
@@ -233,7 +292,108 @@ async def execute_code_variants(code_variants: dict, multi_mcp, session_id: str,
         "all_errors": all_errors
     }
 
-async def run_user_code(output_data: dict, multi_mcp, session_id: str = "default_session", globals_schema: dict = None, inputs: dict = None) -> dict:
+async def process_ast_updates(ast_updates: dict, session_id: str) -> dict:
+    """Process AST-based file updates"""
+    results = {
+        "status": "success",
+        "updated_files": [],
+        "errors": []
+    }
+    
+    session_dir = Path(f"media/generated/{session_id}")
+    
+    for filename, operations in ast_updates.items():
+        try:
+            file_path = session_dir / filename
+            if not file_path.exists():
+                results["errors"].append(f"File not found: {filename}")
+                continue
+                
+            # Read existing file
+            with open(file_path, 'r', encoding='utf-8') as f:
+                original_content = f.read()
+            
+            # Apply operations based on file type
+            if filename.endswith('.html'):
+                updated_content = apply_html_operations(original_content, operations)
+            elif filename.endswith('.css'):
+                updated_content = apply_css_operations(original_content, operations)
+            elif filename.endswith('.js'):
+                updated_content = apply_js_operations(original_content, operations)
+            else:
+                results["errors"].append(f"Unsupported file type: {filename}")
+                continue
+            
+            # Write updated file
+            with open(file_path, 'w', encoding='utf-8') as f:
+                f.write(updated_content)
+            
+            results["updated_files"].append(filename)
+            log_step(f"✅ Updated {filename}")
+            
+        except Exception as e:
+            results["errors"].append(f"Error updating {filename}: {str(e)}")
+            results["status"] = "partial_failure"
+    
+    return results
+
+def apply_html_operations(content: str, operations: list) -> str:
+    """Apply AST operations to HTML content"""
+    soup = BeautifulSoup(content, 'html.parser')
+    
+    for op in operations:
+        if op["type"] == "insert_before":
+            target = soup.select_one(op["selector"])
+            if target:
+                new_element = BeautifulSoup(op["content"], 'html.parser')
+                target.insert_before(new_element)
+                
+        elif op["type"] == "insert_after":
+            target = soup.select_one(op["selector"])
+            if target:
+                new_element = BeautifulSoup(op["content"], 'html.parser')
+                target.insert_after(new_element)
+                
+        elif op["type"] == "replace":
+            target = soup.select_one(op["selector"])
+            if target:
+                new_element = BeautifulSoup(op["content"], 'html.parser')
+                target.replace_with(new_element)
+                
+        elif op["type"] == "append_to":
+            target = soup.select_one(op["selector"])
+            if target:
+                new_element = BeautifulSoup(op["content"], 'html.parser')
+                target.append(new_element)
+    
+    return str(soup)
+
+def apply_css_operations(content: str, operations: list) -> str:
+    """Apply operations to CSS content"""
+    for op in operations:
+        if op["type"] == "add_rule":
+            content += f"\n{op['selector']} {{\n{op['properties']}\n}}\n"
+        elif op["type"] == "replace_rule":
+            # Simple regex replacement for now
+            pattern = rf"{re.escape(op['selector'])}\s*{{[^}}]*}}"
+            replacement = f"{op['selector']} {{\n{op['properties']}\n}}"
+            content = re.sub(pattern, replacement, content, flags=re.DOTALL)
+    
+    return content
+
+def apply_js_operations(content: str, operations: list) -> str:
+    """Apply operations to JavaScript content"""
+    for op in operations:
+        if op["type"] == "append_function":
+            content += f"\n{op['function_code']}\n"
+        elif op["type"] == "replace_function":
+            # Simple regex replacement for function
+            pattern = rf"function\s+{re.escape(op['function_name'])}\s*\([^)]*\)\s*{{[^}}]*}}"
+            content = re.sub(pattern, op['function_code'], content, flags=re.DOTALL)
+    
+    return content
+
+async def run_user_code(output_data: dict, multi_mcp, session_id: str = "default_session", inputs: dict = None) -> dict:
     """
     Main execution function: handles direct files, Python code, or both
     
@@ -241,13 +401,21 @@ async def run_user_code(output_data: dict, multi_mcp, session_id: str = "default
         output_data: CoderAgent output with 'files' and/or 'code_variants'
         multi_mcp: MCP client for tool calls
         session_id: Session identifier
-        globals_schema: Variables from previous tasks
-        inputs: Input data for current task
+        inputs: Input data for current task (from output_chain)
         
     Returns:
         Combined results from file creation and/or code execution
     """
     start_time = time.perf_counter()
+    
+    # 🚨 DEBUG: Print input data
+    print(f"\n🚨 EXECUTOR RECEIVED:")
+    print(f"Session: {session_id}")
+    print(f"Output data keys: {list(output_data.keys()) if output_data else 'NONE'}")
+    print(f"Inputs: {inputs}")
+    if 'code_variants' in output_data:
+        print(f"Code variants: {list(output_data['code_variants'].keys())}")
+    print("=" * 50)
     
     results = {
         "status": "success",
@@ -281,7 +449,7 @@ async def run_user_code(output_data: dict, multi_mcp, session_id: str = "default
             log_step("🐍 Phase 2: Python code execution", symbol="⚙️")
             
             code_results = await execute_code_variants(
-                output_data["code_variants"], multi_mcp, session_id, globals_schema, inputs
+                output_data["code_variants"], multi_mcp, session_id, inputs
             )
             results["code_results"] = code_results
             results["operations"].append("python_code")
@@ -294,6 +462,18 @@ async def run_user_code(output_data: dict, multi_mcp, session_id: str = "default
                     results["status"] = "partial_failure"
                 results["error"] = f"Code execution failed: {code_results['error']}"
         
+        # Phase 3: Process AST Updates (if present)
+        if "ast_updates" in output_data and output_data["ast_updates"]:
+            log_step("🌳 Phase 3: AST-based file updates", symbol="🔄")
+            
+            ast_results = await process_ast_updates(output_data["ast_updates"], session_id)
+            results["ast_results"] = ast_results
+            results["operations"].append("ast_updates")
+            
+            if ast_results["status"] != "success":
+                results["status"] = "partial_failure"
+                results["error"] = f"AST update issues: {ast_results.get('errors', [])}"
+
         # Phase 3: Validate
         if not results["operations"]:
             results["status"] = "no_operation"
@@ -309,7 +489,15 @@ async def run_user_code(output_data: dict, multi_mcp, session_id: str = "default
         if results.get("code_results", {}).get("successful_variant"):
             variant_info = f" ({results['code_results']['successful_variant']} succeeded)"
         
-        log_step(f"🏁 Completed: {ops} | {file_count} files{variant_info} | {results['total_time']:.2f}s", symbol="🎯")
+        log_step(f"🏁 Completed: {ops} | {file_count} files{variant_info} | {results['total_time']:.2f}s", symbol="✅")
+        
+        # 🚨 DEBUG: Print final executor result
+        print(f"\n🚨 EXECUTOR FINAL RESULT:")
+        print(f"Status: {results['status']}")
+        print(f"Operations: {results['operations']}")
+        print(f"Code results: {results.get('code_results', {}).get('result', 'NO_CODE_RESULT')}")
+        print(f"Full results: {results}")
+        print("=" * 60)
         
         return results
         
@@ -319,9 +507,3 @@ async def run_user_code(output_data: dict, multi_mcp, session_id: str = "default
         results["total_time"] = time.perf_counter() - start_time
         log_step(f"💥 Executor failed: {e}", symbol="❌")
         return results
-
-# Backward compatibility function
-async def run_python_code_legacy(code: str, multi_mcp, session_id: str = "default_session", globals_schema: dict = None) -> dict:
-    """Legacy function for backward compatibility with old code paths"""
-    output_data = {"code_variants": {"CODE_1A": code}}
-    return await run_user_code(output_data, multi_mcp, session_id, globals_schema)
