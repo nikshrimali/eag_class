@@ -1,114 +1,122 @@
 import os
 import json
 from pathlib import Path
-from dotenv import load_dotenv
-from google import genai
+from utils.utils import log_step, log_error, log_json_block
 from google.genai.errors import ServerError
 import re
+from utils.json_parser import parse_llm_json
+from agent.agentSession import DecisionSnapshot
 from mcp_servers.multiMCP import MultiMCP
 import ast
-
-
-load_dotenv()
-api_key = os.getenv("GEMINI_API_KEY")
-client = genai.Client(api_key=api_key)
+import time
+from utils.utils import log_step
+import asyncio
+from typing import Any, Literal, Optional
+from agent.agentSession import AgentSession
+import uuid
+from datetime import datetime
+from agent.model_manager import ModelManager
 
 class Decision:
     def __init__(self, decision_prompt_path: str, multi_mcp: MultiMCP, api_key: str | None = None, model: str = "gemini-2.0-flash",  ):
-        load_dotenv()
         self.decision_prompt_path = decision_prompt_path
         self.multi_mcp = multi_mcp
-
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY")
-        if not self.api_key:
-            raise ValueError("GEMINI_API_KEY not found in environment or explicitly provided.")
-        self.client = genai.Client(api_key=self.api_key)
+        self.model = ModelManager()
         
-
-    def run(self, decision_input: dict) -> dict:
+    async def run(self, decision_input: dict, session: Optional[AgentSession] = None) -> dict:
         prompt_template = Path(self.decision_prompt_path).read_text(encoding="utf-8")
         function_list_text = self.multi_mcp.tool_description_wrapper()
         tool_descriptions = "\n".join(f"- `{desc.strip()}`" for desc in function_list_text)
         tool_descriptions = "\n\n### The ONLY Available Tools\n\n---\n\n" + tool_descriptions
         full_prompt = f"{prompt_template.strip()}\n{tool_descriptions}\n\n```json\n{json.dumps(decision_input, indent=2)}\n```"
 
+        raw_text = ""
         try:
-            response = self.client.models.generate_content(
-                model="gemini-2.0-flash",
-                contents=full_prompt
+            log_step("[SENDING PROMPT TO DECISION...]", symbol="→")
+            time.sleep(2)
+            response = await self.model.generate_text(
+                prompt=full_prompt
             )
-        except ServerError as e:
-            print(f"🚫 Decision LLM ServerError: {e}")
-            return {
-                "step_index": 0,
-                "description": "Decision model unavailable: server overload.",
-                "type": "NOP",
-                "code": "",
-                "conclusion": "",
-                "plan_text": ["Step 0: Decision model returned a 503. Exiting to avoid loop."],
-                "raw_text": str(e)
-            }
+            log_step("[RECEIVED OUTPUT FROM DECISION...]", symbol="←")
 
-        raw_text = response.candidates[0].content.parts[0].text.strip()
+            output = parse_llm_json(response, required_keys=["plan_graph", "next_step_id", "code_variants"])
 
-        try:
-            match = re.search(r"```json\s*(\{.*?\})\s*```", raw_text, re.DOTALL)
-            if not match:
-                raise ValueError("No JSON block found")
-
-            json_block = match.group(1)
-            try:
-                output = json.loads(json_block)
-            except json.JSONDecodeError as e:
-                print("⚠️ JSON decode failed, attempting salvage via regex...")
-
-                # Attempt to extract a 'code' block manually
-                code_match = re.search(r'code\s*:\s*"(.*?)"', json_block, re.DOTALL)
-                code_value = bytes(code_match.group(1), "utf-8").decode("unicode_escape") if code_match else ""
-                import pdb; pdb.set_trace()
-
-
-                output = {
-                    "step_index": 0,
-                    "description": "Recovered partial JSON from LLM.",
-                    "type": "CODE" if code_value else "NOP",
-                    "code": code_value,
-                    "conclusion": "",
-                    "plan_text": ["Step 0: Partial plan recovered due to JSON decode error."],
-                    "raw_text": raw_text[:1000]
-                }
-
-            # Handle flattened or nested format
-            if "next_step" in output:
-                output.update(output.pop("next_step"))
-
-            defaults = {
-                "step_index": 0,
-                "description": "Missing from LLM response",
-                "type": "NOP",
-                "code": "",
-                "conclusion": "",
-                "plan_text": ["Step 0: No valid plan returned by LLM."]
-            }
-            for key, default in defaults.items():
-                output.setdefault(key, default)
+            if session:
+                session.add_decision_snapshot(
+                    DecisionSnapshot(
+                        run_id=decision_input.get("run_id", str(uuid.uuid4())),
+                        input=decision_input,
+                        plan_graph=output["plan_graph"],
+                        next_step_id=output["next_step_id"],
+                        code_variants=output["code_variants"],
+                        output=output,
+                        timestamp=decision_input.get("timestamp"),
+                        return_to=""
+                    )
+                )
 
             return output
 
-        except Exception as e:
-            import pdb; pdb.set_trace()
-            print("❌ Unrecoverable exception while parsing LLM response:", str(e))
+        except ServerError as e:
+            log_error(f"🚫 DECISION LLM ServerError: {e}")
+            if session:
+                session.add_decision_snapshot(
+                    DecisionSnapshot(
+                        run_id=decision_input.get("run_id", str(uuid.uuid4())),
+                        input=decision_input,
+                        plan_graph={},
+                        next_step_id="",
+                        code_variants={},
+                        output={"error": "ServerError", "message": str(e)},
+                        timestamp=decision_input.get("timestamp"),
+                        return_to=""
+                    )
+                )
             return {
-                "step_index": 0,
-                "description": f"Exception while parsing LLM output: {str(e)}",
-                "type": "NOP",
-                "code": "",
-                "conclusion": "",
-                "plan_text": ["Step 0: Exception occurred while processing LLM response."],
-                "raw_text": raw_text[:1000]
+                "plan_graph": {},
+                "next_step_id": "",
+                "code_variants": {},
+                "error": "Decision ServerError: LLM unavailable"
+            }
+
+        except Exception as e:
+            log_error(f"🛑 DECISION ERROR: {str(e)}")
+            if session:
+                session.add_decision_snapshot(
+                    DecisionSnapshot(
+                        run_id=decision_input.get("run_id", str(uuid.uuid4())),
+                        input=decision_input,
+                        plan_graph={},
+                        next_step_id="",
+                        code_variants={},
+                        output={"error": str(e), "raw_text": raw_text},
+                        timestamp=decision_input.get("timestamp"),
+                        return_to=""
+                    )
+                )
+            return {
+                "plan_graph": {},
+                "next_step_id": "",
+                "code_variants": {},
+                "error": "Decision failed due to malformed response"
             }
 
 
 
-
-
+def build_decision_input(ctx, query, p_out, strategy):
+    return {
+        "current_time": datetime.utcnow().isoformat(),
+        "plan_mode": "initial",
+        "planning_strategy": strategy,
+        "original_query": query,
+        "perception": p_out,
+        "plan_graph": {},  # initially empty
+        "completed_steps": [ctx.graph.nodes[n]["data"].__dict__ for n in ctx.graph.nodes if ctx.graph.nodes[n]["data"].status == "completed"],
+        "failed_steps": [ctx.graph.nodes[n]["data"].__dict__ for n in ctx.failed_nodes],
+        "globals_schema": {
+            k: {
+                "type": type(v).__name__,
+                "preview": str(v)[:500] + ("…" if len(str(v)) > 500 else "")
+            } for k, v in ctx.globals.items()
+        }
+    }

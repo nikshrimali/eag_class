@@ -23,9 +23,11 @@ import trafilatura
 import pymupdf4llm
 import re
 import base64 # ollama needs base64-encoded-image
+import asyncio
 
 
-mcp = FastMCP("Calculator")
+
+mcp = FastMCP("Local Storage RAG")
 
 EMBED_URL = "http://localhost:11434/api/embeddings"
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
@@ -80,7 +82,7 @@ No – if they are about different topics and should be separated
 
 Just respond in one word (Yes or No), and do not provide any further explanation.
 """
-    print(f"\n🔍 Comparing chunk {index} and {index+1}")
+    print(f"\nComparing chunk {index} and {index+1}")
     print(f"  Chunk {index} → {chunk1[:60]}{'...' if len(chunk1) > 60 else ''}")
     print(f"  Chunk {index+1} → {chunk2[:60]}{'...' if len(chunk2) > 60 else ''}")
 
@@ -91,7 +93,7 @@ Just respond in one word (Yes or No), and do not provide any further explanation
     })
     result.raise_for_status()
     reply = result.json().get("message", {}).get("content", "").strip().lower()
-    print(f"  ✅ Model reply: {reply}")
+    print(f"Model reply: {reply}")
     return reply.startswith("yes")
 
 
@@ -118,14 +120,29 @@ def search_stored_documents_rag(input: SearchDocumentsInput) -> list[str]:
 
 
 def caption_image(img_url_or_path: str) -> str:
-    mcp_log("CAPTION", f"🖼️ Attempting to caption image: {img_url_or_path}")
+    mcp_log("CAPTION", f"Attempting to caption image: {img_url_or_path}")
 
-    full_path = Path(__file__).parent / "documents" / img_url_or_path
-    full_path = full_path.resolve()
+    # Check if input is a URL
+    if img_url_or_path.startswith("http://") or img_url_or_path.startswith("https://"):
+        try:
+            result = requests.get(img_url_or_path)
+            if result.status_code != 200:
+                raise Exception(f"HTTP {result.status_code}")
+            encoded_image = base64.b64encode(result.content).decode("utf-8")
+        except Exception as e:
+            mcp_log("ERROR", f"Failed to download image from URL: {e}")
+            return f"[Image could not be downloaded: {img_url_or_path}]"
+    else:
+        full_path = Path(__file__).parent / "documents" / img_url_or_path
+        full_path = full_path.resolve()
 
-    if not full_path.exists():
-        mcp_log("ERROR", f"❌ Image file not found: {full_path}")
-        return f"[Image file not found: {img_url_or_path}]"
+        if not full_path.exists():
+            mcp_log("ERROR", f"Image file not found: {full_path}")
+            return f"[Image file not found: {img_url_or_path}]"
+
+        with open(full_path, "rb") as img_file:
+            encoded_image = base64.b64encode(img_file.read()).decode("utf-8")
+
 
     try:
         if img_url_or_path.startswith("http"): # for extract_web_pages
@@ -137,11 +154,11 @@ def caption_image(img_url_or_path: str) -> str:
 
         # Set stream=True to get the full generator-style output
         with requests.post(OLLAMA_URL, json={
-            "model": GEMMA_MODEL,
-            "prompt": "If there is lot of text in the image, then ONLY reply back with exact text in the image, else Describe the image such that your result can replace 'alt-text' for it. Only explain the contents of the image and provide no further explaination.",
-            "images": [encoded_image],
-            "stream": True
-        }, stream=True) as result:
+                "model": GEMMA_MODEL,
+                "prompt": "Look only at the attached image. If it's code, output it exactly as text. If it's a visual scene, describe it as you would for an image alt-text. Never generate new code. Return only the contents of the image.",
+                "images": [encoded_image],
+                "stream": True
+            }, stream=True) as result:
 
             caption_parts = []
             for line in result.iter_lines():
@@ -149,18 +166,18 @@ def caption_image(img_url_or_path: str) -> str:
                     continue
                 try:
                     data = json.loads(line)
-                    caption_parts.append(data.get("result", ""))
+                    caption_parts.append(data.get("response", ""))  # ✅ fixed key
                     if data.get("done", False):
                         break
                 except json.JSONDecodeError:
-                    continue  # silently skip malformed lines
+                    continue  # skip malformed lines
 
             caption = "".join(caption_parts).strip()
-            mcp_log("CAPTION", f"✅ Caption generated: {caption}")
+            mcp_log("CAPTION", f"Caption generated: {caption}")
             return caption if caption else "[No caption returned]"
 
     except Exception as e:
-        mcp_log("ERROR", f"⚠️ Failed to caption image {img_url_or_path}: {e}")
+        mcp_log("ERROR", f"Failed to caption image {img_url_or_path}: {e}")
         return f"[Image could not be processed: {img_url_or_path}]"
 
 
@@ -177,7 +194,7 @@ def replace_images_with_captions(markdown: str) -> str:
                 img_path = Path(__file__).parent / "documents" / src
                 if img_path.exists():
                     img_path.unlink()
-                    mcp_log("INFO", f"🗑️ Deleted image after captioning: {img_path}")
+                    mcp_log("INFO", f"Deleted image after captioning: {img_path}")
             return f"**Image:** {caption}"
         except Exception as e:
             mcp_log("WARN", f"Image deletion failed: {e}")
@@ -186,27 +203,27 @@ def replace_images_with_captions(markdown: str) -> str:
     return re.sub(r'!\[(.*?)\]\((.*?)\)', replace, markdown)
 
 
+# @mcp.tool()
+# def convert_webpage_url_into_markdown(input: UrlInput) -> MarkdownOutput:
+#     """Return clean webpage content without Ads, and clutter. """
+
+#     downloaded = trafilatura.fetch_url(input.url)
+#     if not downloaded:
+#         return MarkdownOutput(markdown="Failed to download the webpage.")
+
+#     markdown = trafilatura.extract(
+#         downloaded,
+#         include_comments=False,
+#         include_tables=True,
+#         include_images=True,
+#         output_format='markdown'
+#     ) or ""
+
+#     markdown = replace_images_with_captions(markdown)
+#     return MarkdownOutput(markdown=markdown)
+
 @mcp.tool()
-def convert_webpage_url_into_markdown(input: UrlInput) -> MarkdownOutput:
-    """Return clean webpage content without Ads, and clutter. """
-
-    downloaded = trafilatura.fetch_url(input.url)
-    if not downloaded:
-        return MarkdownOutput(markdown="Failed to download the webpage.")
-
-    markdown = trafilatura.extract(
-        downloaded,
-        include_comments=False,
-        include_tables=True,
-        include_images=True,
-        output_format='markdown'
-    ) or ""
-
-    markdown = replace_images_with_captions(markdown)
-    return MarkdownOutput(markdown=markdown)
-
-@mcp.tool()
-def extract_pdf(input: FilePathInput) -> MarkdownOutput:
+def convert_pdf_to_markdown(input: FilePathInput) -> MarkdownOutput:
     """Convert PDF to markdown. """
 
 
@@ -224,6 +241,7 @@ def extract_pdf(input: FilePathInput) -> MarkdownOutput:
         image_path=str(global_image_dir)
     )
 
+
     # Re-point image links in the markdown
     markdown = re.sub(
         r'!\[\]\((.*?/images/)([^)]+)\)',
@@ -233,6 +251,12 @@ def extract_pdf(input: FilePathInput) -> MarkdownOutput:
 
     markdown = replace_images_with_captions(markdown)
     return MarkdownOutput(markdown=markdown)
+
+
+@mcp.tool()
+def caption_images(img_url_or_path: str) -> str:
+    caption = caption_image(img_url_or_path)
+    return "The contents of this image are: " + caption
 
 
 def semantic_merge(text: str) -> list[str]:
@@ -336,7 +360,7 @@ def process_documents():
 
             if ext == ".pdf":
                 mcp_log("INFO", f"Using MuPDF4LLM to extract {file.name}")
-                markdown = extract_pdf(FilePathInput(file_path=str(file))).markdown
+                markdown = convert_pdf_to_markdown(FilePathInput(file_path=str(file))).markdown
 
             elif ext in [".html", ".htm", ".url"]:
                 mcp_log("INFO", f"Using Trafilatura to extract {file.name}")
@@ -387,6 +411,7 @@ def process_documents():
 
         except Exception as e:
             mcp_log("ERROR", f"Failed to process {file.name}: {e}")
+    print("READY")
 
 
 
@@ -401,11 +426,11 @@ def ensure_faiss_ready():
         mcp_log("INFO", "Index already exists. Skipping regeneration.")
 
 
-if __name__ == "__main__":
+async def main():
     print("STARTING THE SERVER AT AMAZING LOCATION")
 
     if len(sys.argv) > 1 and sys.argv[1] == "dev":
-        mcp.run() # Run without transport for dev server
+        mcp.run()  # Run without transport for dev server
     else:
         # Start the server in a separate thread
         import threading
@@ -414,7 +439,7 @@ if __name__ == "__main__":
         server_thread.start()
         
         # Wait a moment for the server to start
-        time.sleep(2)
+        await asyncio.sleep(2)
         
         # Process documents after server is running
         process_documents()
@@ -422,6 +447,9 @@ if __name__ == "__main__":
         # Keep the main thread alive
         try:
             while True:
-                time.sleep(1)
+                await asyncio.sleep(1)
         except KeyboardInterrupt:
             print("\nShutting down...")
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,3 +1,4 @@
+from utils.utils import log_step, log_error
 import os
 import sys
 import asyncio
@@ -8,78 +9,98 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 import ast
 
+try:
+    from mcp.client.sse import sse_client
+    SSE_SUPPORTED = True
+except ImportError:
+    SSE_SUPPORTED = False
+
 class MCP:
     def __init__(
         self,
         server_script: str = "mcp_server_2.py",
         working_dir: Optional[str] = None,
         server_command: Optional[str] = None,
+        transport: str = "stdio"
     ):
         self.server_script = server_script
         self.working_dir = working_dir or os.getcwd()
         self.server_command = server_command or sys.executable
+        self.transport = transport
+        self.session: Optional[ClientSession] = None
+        self.session_context = None
+
+    async def ensure_session(self):
+        if self.session:
+            return self.session
+
+        if self.transport == "stdio":
+            params = StdioServerParameters(
+                command=self.server_command,
+                args=[self.server_script],
+                cwd=self.working_dir
+            )
+            self.session_context = stdio_client(params)
+        elif self.transport == "sse":
+            if not SSE_SUPPORTED:
+                raise ImportError("MCP SSE client not available. Please update your MCP SDK.")
+            self.session_context = sse_client(self.server_script)
+        else:
+            raise ValueError(f"Unsupported transport: {self.transport}")
+
+        read, write = await self.session_context.__aenter__()
+        self.session = ClientSession(read, write)
+        await self.session.__aenter__()
+        await self.session.initialize()
+        return self.session
 
     async def list_tools(self):
-        server_params = StdioServerParameters(
-            command=self.server_command,
-            args=[self.server_script],
-            cwd=self.working_dir
-        )
-        async with stdio_client(server_params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                tools_result = await session.list_tools()
-                return tools_result.tools
+        session = await self.ensure_session()
+        tools_result = await session.list_tools()
+        return tools_result.tools
 
     async def call_tool(self, tool_name: str, arguments: dict) -> Any:
-        server_params = StdioServerParameters(
-            command=self.server_command,
-            args=[self.server_script],
-            cwd=self.working_dir
-        )
-        async with stdio_client(server_params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                return await session.call_tool(tool_name, arguments=arguments)
+        session = await self.ensure_session()
+        return await session.call_tool(tool_name, arguments)
+
+    async def shutdown(self):
+        if self.session:
+            await self.session.__aexit__(None, None, None)
+        if self.session_context:
+            await self.session_context.__aexit__(None, None, None)
 
 class MultiMCP:
     def __init__(self, server_configs: List[dict]):
         self.server_configs = server_configs
         self.tool_map: Dict[str, Dict[str, Any]] = {}
         self.server_tools: Dict[str, List[Any]] = {}
+        self.client_cache: Dict[str, MCP] = {}
 
     async def initialize(self):
-        print("in MultiMCP initialize")
         for config in self.server_configs:
             try:
-                params = StdioServerParameters(
-                    command=sys.executable,
-                    args=[config["script"]],
-                    cwd=config.get("cwd", os.getcwd())
+                transport = config.get("transport", "stdio")
+                client = MCP(
+                    server_script=config["script"],
+                    working_dir=config.get("cwd", os.getcwd()),
+                    transport=transport
                 )
-                print(f"→ Scanning tools from: {config['script']} in {params.cwd}")
-                async with stdio_client(params) as (read, write):
-                    print("Connection established, creating session...")
-                    try:
-                        async with ClientSession(read, write) as session:
-                            print("[agent] Session created, initializing...")
-                            await session.initialize()
-                            print("[agent] MCP session initialized")
-                            tools = await session.list_tools()
-                            print(f"\n→ Tools received: {[tool.name for tool in tools.tools]}")
-                            for tool in tools.tools:
-                                self.tool_map[tool.name] = {
-                                    "config": config,
-                                    "tool": tool
-                                }
-                                server_key = config["id"]
-                                if server_key not in self.server_tools:
-                                    self.server_tools[server_key] = []
-                                self.server_tools[server_key].append(tool)
-                    except Exception as se:
-                        print(f"❌ Session error: {se}")
+                self.client_cache[config["id"]] = client
+
+                log_step(f"Scanning tools from: {config['script']} ({transport})", symbol="→ ")
+                tools = await client.list_tools()
+                log_step(f"Tools received: {[tool.name for tool in tools]}", symbol="→ ")
+                for tool in tools:
+                    self.tool_map[tool.name] = {
+                        "config": config,
+                        "tool": tool
+                    }
+                    server_key = config["id"]
+                    if server_key not in self.server_tools:
+                        self.server_tools[server_key] = []
+                    self.server_tools[server_key].append(tool)
             except Exception as e:
-                print(f"❌ Error initializing MCP server {config['script']}: {e}")
+                log_step(f"Error initializing MCP server {config['script']}: {e}", symbol="❌")
 
     async def call_tool(self, tool_name: str, arguments: dict) -> Any:
         entry = self.tool_map.get(tool_name)
@@ -87,26 +108,10 @@ class MultiMCP:
             raise ValueError(f"Tool '{tool_name}' not found on any server.")
 
         config = entry["config"]
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=[config["script"]],
-            cwd=config.get("cwd", os.getcwd())
-        )
-
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                return await session.call_tool(tool_name, arguments)
-
-
+        client = self.client_cache[config["id"]]
+        return await client.call_tool(tool_name, arguments)
 
     async def function_wrapper(self, tool_name: str, *args):
-        """
-        Call a tool like a function with positional args OR a single string like 'add(45, 55)'.
-        Returns the most relevant parsed result.
-        """
-        # ── Handle LLM-style string input like: "add(45, 55) or ("send_email", ("a@b.com", "hello"))" ─────────────────
-        # ── Handle string-form function call like "add(10, 20)" ──────────────
         if isinstance(tool_name, str) and len(args) == 0:
             stripped = tool_name.strip()
             if stripped.endswith(")") and "(" in stripped:
@@ -119,8 +124,6 @@ class MultiMCP:
                 except Exception as e:
                     raise ValueError(f"Failed to parse function string '{tool_name}': {e}")
 
-
-        # ── Look up tool ─────────────────────────────────────
         tool_entry = self.tool_map.get(tool_name)
         if not tool_entry:
             raise ValueError(f"Tool '{tool_name}' not found.")
@@ -129,7 +132,6 @@ class MultiMCP:
         schema = tool.inputSchema
         params = {}
 
-        # ── Build input payload ──────────────────────────────
         if "input" in schema.get("properties", {}):
             inner_key = next(iter(schema.get("$defs", {})), None)
             inner_props = schema["$defs"][inner_key]["properties"]
@@ -143,7 +145,6 @@ class MultiMCP:
                 raise ValueError(f"{tool_name} expects {len(param_names)} args, got {len(args)}")
             params = dict(zip(param_names, args))
 
-        # ── Call and Normalize Output ────────────────────────
         result = await self.call_tool(tool_name, params)
 
         try:
@@ -157,14 +158,11 @@ class MultiMCP:
                     return next(iter(parsed.values()))
                 return parsed
 
-            return parsed  # primitive type
+            return parsed
         except Exception:
-            return result  # fallback if parse fails
-
-
+            return result
 
     def tool_description_wrapper(self) -> List[str]:
-        """Format tool usage as: tool(type, type)  # description"""
         examples = []
         for tool in self.get_all_tools():
             schema = tool.inputSchema
@@ -183,8 +181,6 @@ class MultiMCP:
             examples.append(f"{tool.name}({signature_str})  # {tool.description}")
         return examples
 
-
-
     async def list_all_tools(self) -> List[str]:
         return list(self.tool_map.keys())
 
@@ -198,5 +194,15 @@ class MultiMCP:
                 tools.extend(self.server_tools[server])
         return tools
 
+    # async def shutdown(self):
+    #     for client in self.client_cache.values():
+    #         await client.shutdown()
+
+
     async def shutdown(self):
-        pass
+        for client in self.client_cache.values():
+            if client.session:
+                await client.session.__aexit__(None, None, None)
+            if client.session_context:
+                await client.session_context.__aexit__(None, None, None)
+

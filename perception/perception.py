@@ -1,111 +1,128 @@
 import os
 import json
 import uuid
-import datetime
+import time
+from datetime import datetime
 from pathlib import Path
 from dotenv import load_dotenv
-from google import genai
+from typing import Optional
+
 from google.genai.errors import ServerError
 
-load_dotenv()
-api_key = os.getenv("GEMINI_API_KEY")
-client = genai.Client(api_key=api_key)
+from agent.agentSession import AgentSession, PerceptionSnapshot
+from utils.utils import log_step, log_error, log_json_block
+from utils.json_parser import parse_llm_json
+from agent.model_manager import ModelManager
+
+
 
 class Perception:
-    def __init__(self, perception_prompt_path: str, api_key: str | None = None, model: str = "gemini-2.0-flash"):
-        load_dotenv()
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY")
-        if not self.api_key:
-            raise ValueError("GEMINI_API_KEY not found in environment or explicitly provided.")
-        self.client = genai.Client(api_key=self.api_key)
+    def __init__(self, perception_prompt_path: str, api_key: Optional[str] = None, model: str = "gemini-2.0-flash"):
         self.perception_prompt_path = perception_prompt_path
+        self.model = ModelManager()
 
-    def build_perception_input(self, raw_input: str, memory: list, current_plan = "", snapshot_type: str = "user_query") -> dict:
-        if memory:
-            memory_excerpt = {
-                f"memory_{i+1}": {
-                    "query": res["query"],
-                    "result_requirement": res["result_requirement"],
-                    "solution_summary": res["solution_summary"]
-                }
-                for i, res in enumerate(memory)}
-        else:
-            memory_excerpt = {}
-
-        return {
-            "run_id": str(uuid.uuid4()),
-            "snapshot_type": snapshot_type,
-            "raw_input": raw_input,
-            "memory_excerpt": memory_excerpt,
-            "prev_objective": "",
-            "prev_confidence": None,
-            "timestamp": datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z",
-            "schema_version": 1,
-            "current_plan" : current_plan or "Inain Query Mode, plan not created"
-        }
-    
-    def run(self, perception_input: dict) -> dict:
-        """Run perception on given input using the specified prompt file."""
+    async def run(self, p_input: dict, session: Optional[AgentSession] = None) -> dict:
         prompt_template = Path(self.perception_prompt_path).read_text(encoding="utf-8")
-        full_prompt = f"{prompt_template.strip()}\n\n```json\n{json.dumps(perception_input, indent=2)}\n```"
+        full_prompt = (
+            f"{prompt_template.strip()}\n\n"
+            "```json\n"
+            f"{json.dumps(p_input, indent=2)}\n"
+            "```"
+        )
 
         try:
-            response = self.client.models.generate_content(
-                model="gemini-2.0-flash",
-                contents=full_prompt
+            log_step("[SENDING PROMPT TO PERCEPTION...]", symbol="→")
+            # import pdb; pdb.set_trace()
+            time.sleep(2)
+            response = await self.model.generate_text(
+                prompt=full_prompt
             )
         except ServerError as e:
             print(f"🚫 Perception LLM ServerError: {e}")
             return {
-                "step_index": 0,
-                "description": "Perception model unavailable: server overload.",
-                "type": "NOP",
-                "code": "",
-                "conclusion": "",
-                "plan_text": ["Step 0: Perception model returned a 503. Exiting to avoid loop."],
-                "raw_text": str(e)
+                "entities": [],
+                "result_requirement": "Unavailable due to 503 error.",
+                "original_goal_achieved": False,
+                "reasoning": "Gemini model was not reachable.",
+                "local_goal_achieved": False,
+                "local_reasoning": "N/A",
+                "last_tooluse_summary": "None",
+                "solution_summary": "503 Unavailable. The service is currently unavailable.",
+                "confidence": "0.0",
+                "route": "decision"
             }
-
-        raw_text = response.text.strip()
+            
+        log_step("[RECEIVED OUTPUT FROM PERCEPTION...]", symbol="←")
 
         try:
-            json_block = raw_text.split("```json")[1].split("```")[0].strip()
-
-            # Minimal sanitization — no unicode decoding
-            output = json.loads(json_block)
-
-            # ✅ Patch missing fields for PerceptionSnapshot
-            required_fields = {
-                "entities": [],
-                "result_requirement": "No requirement specified.",
-                "original_goal_achieved": False,
-                "reasoning": "No reasoning given.",
-                "local_goal_achieved": False,
-                "local_reasoning": "No local reasoning given.",
-                "last_tooluse_summary": "None",
-                "solution_summary": "No summary.",
-                "confidence": "0.0"
-            }
-
-            for key, default in required_fields.items():
-                output.setdefault(key, default)
-
+            output = parse_llm_json(response, required_keys=['entities', 'result_requirement', 'original_goal_achieved', 'reasoning', 'local_goal_achieved', 'local_reasoning', 'last_tooluse_summary', 'solution_summary', 'confidence', 'route'])
+            if output.get("route") == "summarize" and "instruction_to_summarize" not in output:
+                output["instruction_to_summarize"] = "Summarize the final results clearly. Format as plain text."
+            # Success block
+            if session:
+                session.add_perception_snapshot(
+                    PerceptionSnapshot(
+                        run_id=p_input["run_id"],
+                        snapshot_type=p_input["snapshot_type"],
+                        entities=output.get("entities", []),
+                        result_requirement=output.get("result_requirement", ""),
+                        original_goal_achieved=output.get("original_goal_achieved", False),
+                        reasoning=output.get("reasoning", ""),
+                        local_goal_achieved=output.get("local_goal_achieved", False),
+                        local_reasoning=output.get("local_reasoning", ""),
+                        last_tooluse_summary=output.get("last_tooluse_summary", ""),
+                        solution_summary=output.get("solution_summary", ""),
+                        confidence=output.get("confidence", "0.0"),
+                        route=output.get("route", "decision"),
+                        timestamp=p_input.get("timestamp"),
+                        return_to=""
+                    )
+                )
             return output
 
         except Exception as e:
-            # Optional: log to disk for inspection
             import pdb; pdb.set_trace()
-
-            print("❌ EXCEPTION IN PERCEPTION:", e)
-            return {
+            log_error("🛑 EXCEPTION IN PERCEPTION:", e)
+            # Fallback output
+            fallback_output = {
                 "entities": [],
                 "result_requirement": "N/A",
                 "original_goal_achieved": False,
                 "reasoning": "Perception failed to parse model output as JSON.",
                 "local_goal_achieved": False,
                 "local_reasoning": "Could not extract structured information.",
+                "last_tooluse_summary": "None",
                 "solution_summary": "Not ready yet",
-                "confidence": "0.0"
+                "confidence": "0.0",
+                "route": "decision"
             }
 
+            if session:
+                session.add_perception_snapshot(
+                    PerceptionSnapshot(
+                        run_id=p_input.get("run_id", str(uuid.uuid4())),
+                        snapshot_type=p_input.get("snapshot_type", "unknown"),
+                        **fallback_output,
+                        timestamp=p_input.get("timestamp"),
+                        return_to=""
+                    )
+                )
+            return fallback_output
 
+def build_perception_input(query, memory, ctx, snapshot_type="user_query"):
+    return {
+        "current_time": datetime.utcnow().isoformat(),
+        "run_id": f"{ctx.session_id}-P",
+        "snapshot_type": snapshot_type,
+        "original_query": query,
+        "raw_input": query if snapshot_type == "user_query" else str(ctx.globals),
+        "memory_excerpt": memory,
+        "current_plan": getattr(ctx, "plan_graph", {}),
+        "completed_steps": [ctx.graph.nodes[n]["data"].__dict__ for n in ctx.graph.nodes if ctx.graph.nodes[n]["data"].status == "completed"],
+        "failed_steps": [ctx.graph.nodes[n]["data"].__dict__ for n in ctx.failed_nodes],
+        "globals_schema": {
+            k: (type(v).__name__, str(v)[:120]) for k, v in ctx.globals.items()
+        },
+        "timestamp": "...",
+        "schema_version": 1
+    }

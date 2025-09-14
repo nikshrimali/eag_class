@@ -70,7 +70,7 @@ perecption_2 = """
 with open("decision_prompt.txt", "r", encoding="utf-8") as f:
     content = f.read()
 
-prompt = content + decision_2
+prompt = content + decision_1
 
 load_dotenv()
 api_key = os.getenv("GEMINI_API_KEY")

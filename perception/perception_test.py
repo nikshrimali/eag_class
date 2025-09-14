@@ -1,21 +1,26 @@
-from perception import Perception
-import asyncio
+
+import sys
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+
+from perception import Perception, build_perception_input
+from utils.utils import log_step
+import os
 
 def test_perception():
-    perception = Perception()
-    result = perception.run(
-        prompt_path="prompts/perception_prompt.txt",
-        perception_input={
-            "run_id": "abc",
-            "snapshot_type": "user_query",
-            "raw_input": "Find number of BHK variants available in DLF Camelia from local sources.",
-            "memory_excerpt": {},
-            "prev_objective": "",
-            "prev_confidence": None,
-            "timestamp": "2025-05-06T10:00:00Z",
-            "schema_version": 1
-        }
-    )
-    print(result)
+    perception_prompt_path = "prompts/perception_prompt.txt"
+    perception = Perception(perception_prompt_path)
+    dummy_ctx = type("DummyCtx", (), {
+        "session_id": "test123",
+        "globals": {},
+        "graph": type("G", (), {"nodes": {}, "edges": []})(),
+        "failed_nodes": []
+    })()
+    memory = []
+    input_data = build_perception_input("What is 4 + 4?", memory, dummy_ctx)
+    log_step("Perception Input", input_data)
+    result = perception.run(input_data)
+    log_step("Perception Output", result)
 
-test_perception()
+if __name__ == "__main__":
+    test_perception()

@@ -3,6 +3,11 @@ from typing import Any, Literal, Optional
 import uuid
 import time
 import json
+from datetime import datetime
+
+# Used by all snapshots
+def current_utc_ts() -> str:
+    return datetime.utcnow().isoformat(timespec="seconds") + "Z"
 
 @dataclass
 class ToolCode:
@@ -18,6 +23,8 @@ class ToolCode:
 
 @dataclass
 class PerceptionSnapshot:
+    run_id: str
+    snapshot_type: str
     entities: list[str]
     result_requirement: str
     original_goal_achieved: bool
@@ -27,6 +34,49 @@ class PerceptionSnapshot:
     last_tooluse_summary: str
     solution_summary: str
     confidence: str
+    route: str
+    timestamp: str
+    return_to: str = ""
+
+
+@dataclass
+class DecisionSnapshot:
+    run_id: str
+    input: dict
+    output: dict
+    next_step_id: str
+    plan_graph: dict
+    code_variants: dict
+    timestamp: str = current_utc_ts()
+    return_to: str = ""
+
+
+@dataclass
+class ExecutionSnapshot:
+    run_id: str
+    step_id: str
+    variant_used: str
+    code: str                     # NEW: full code string
+    status: str                   # "success" or "error"
+    result: Optional[Any]        # whatever run_user_code returns
+    error: Optional[str]
+    execution_time: str          # original start_timestamp
+    total_time: str              # precomputed in run_user_code
+    return_to: str = ""
+
+
+
+@dataclass
+class SummarizerSnapshot:
+    run_id: str
+    input: dict
+    summary_output: str
+    success: bool
+    error: Optional[str]
+    timestamp: str = current_utc_ts()
+    return_to: str = ""
+
+
 
 @dataclass
 class Step:
@@ -42,6 +92,7 @@ class Step:
     attempts: int = 0
     was_replanned: bool = False
     parent_index: Optional[int] = None
+    generated_vars: list[str] = None
 
     def to_dict(self):
         return {
@@ -56,7 +107,8 @@ class Step:
             "status": self.status,
             "attempts": self.attempts,
             "was_replanned": self.was_replanned,
-            "parent_index": self.parent_index
+            "parent_index": self.parent_index,
+            "generated_vars": self.generated_vars if self.generated_vars else [],
         }
 
 
@@ -64,7 +116,15 @@ class AgentSession:
     def __init__(self, session_id: str, original_query: str):
         self.session_id = session_id
         self.original_query = original_query
-        self.perception: Optional[PerceptionSnapshot] = None
+        # self.perception: Optional[PerceptionSnapshot] = None
+        self.perception_snapshots: list[PerceptionSnapshot] = []
+        self.decision_snapshots: list[DecisionSnapshot] = []
+        self.execution_snapshots: list[ExecutionSnapshot] = []
+        self.summarizer_snapshots: list[SummarizerSnapshot] = []
+        self.final_summary = None
+        self.status: str = "in_progress"
+        self.completed_at: Optional[str] = None
+
         self.plan_versions: list[dict[str, Any]] = []
         self.state = {
             "original_goal_achieved": False,
@@ -75,8 +135,20 @@ class AgentSession:
             
         }
 
-    def add_perception(self, snapshot: PerceptionSnapshot):
-        self.perception = snapshot
+    # def add_perception(self, snapshot: PerceptionSnapshot):
+    #     self.perception = snapshot
+    def add_perception_snapshot(self, snapshot: PerceptionSnapshot):
+        self.perception_snapshots.append(snapshot)
+
+    def add_decision_snapshot(self, snapshot: DecisionSnapshot):
+        self.decision_snapshots.append(snapshot)
+
+    def add_execution_snapshot(self, snapshot: ExecutionSnapshot):
+        self.execution_snapshots.append(snapshot)
+
+    def add_summarizer_snapshot(self, snapshot: SummarizerSnapshot):
+        self.summarizer_snapshots.append(snapshot)
+
 
     def add_plan_version(self, plan_texts: list[str], steps: list[Step]):
         plan = {
@@ -90,18 +162,17 @@ class AgentSession:
         return sum(len(v["steps"]) for v in self.plan_versions)
 
 
-    def to_json(self):
+    def to_json(self) -> dict:
         return {
             "session_id": self.session_id,
             "original_query": self.original_query,
-            "perception": asdict(self.perception) if self.perception else None,
-            "plan_versions": [
-                {
-                    "plan_text": p["plan_text"],
-                    "steps": [asdict(s) for s in p["steps"]]
-                } for p in self.plan_versions
-            ],
-            "state_snapshot": self.get_snapshot_summary()
+            "perception_snapshots": [asdict(p) for p in self.perception_snapshots],
+            "decision_snapshots": [asdict(d) for d in self.decision_snapshots],
+            "execution_snapshots": [asdict(e) for e in self.execution_snapshots],
+            "summarizer_snapshots": [asdict(s) for s in self.summarizer_snapshots],
+            "final_summary": self.final_summary,
+            "status": self.status,
+            "completed_at": self.completed_at
         }
 
     def get_snapshot_summary(self):
@@ -109,15 +180,21 @@ class AgentSession:
             "session_id": self.session_id,
             "query": self.original_query,
             "final_plan": self.plan_versions[-1]["plan_text"] if self.plan_versions else [],
-           "final_steps": [
+            "final_steps": [
                     asdict(s)
                     for version in self.plan_versions
                     for s in version["steps"]
                     if s.status == "completed"
                 ],
+            "final_executed_plan": [
+                s.description
+                for version in self.plan_versions
+                for s in version["steps"]
+                if s.status == "completed"
+            ],
             "final_answer": self.state["final_answer"],
-            "confidence": self.state["confidence"],
-            "reasoning_note": self.state["reasoning_note"]
+            "reasoning_note": self.state["reasoning_note"],
+            "confidence": self.state["confidence"]
         }
 
     def mark_complete(self, perception: PerceptionSnapshot, final_answer: Optional[str] = None, fallback_confidence: float = 0.95):
@@ -126,8 +203,10 @@ class AgentSession:
             "final_answer": final_answer or perception.solution_summary,
             "confidence": perception.confidence or fallback_confidence,
             "reasoning_note": perception.reasoning,
-            "solution_summary": perception.solution_summary
+            "solution_summary": perception.solution_summary,
         })
+        # set the dedicated final_summary used in log
+        self.final_summary = final_answer or perception.solution_summary
 
 
 
@@ -137,9 +216,9 @@ class AgentSession:
         print(f"Query: {self.original_query}")
         time.sleep(delay)
 
-        if self.perception:
+        if self.perception_snapshots:
             print("\n[Perception 0] Initial ERORLL:")
-            print(f"  {asdict(self.perception)}")
+            print(f"  {asdict(self.perception_snapshots)}")
             time.sleep(delay)
 
         for i, version in enumerate(self.plan_versions):
