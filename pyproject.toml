@@ -1,7 +1,7 @@
 [project]
-name = "s13a"
-version = "0.1.0"
-description = "Add your description here"
+name = "s14b"
+version = "0.2.0"
+description = "Seraphine Agentic Pipeline"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -9,6 +9,7 @@ dependencies = [
     "dotenv>=0.9.9",
     "google-genai>=1.16.1",
     "mss>=10.0.0",
+    "networkx>=3.5",
     "numpy>=2.2.6",
     "onnx>=1.18.0",
     "onnxruntime-gpu>=1.22.0",
