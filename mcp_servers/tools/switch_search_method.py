@@ -6,6 +6,8 @@ from bs4 import BeautifulSoup
 from datetime import datetime, timedelta
 import urllib.parse
 from playwright.async_api import async_playwright
+import os
+import platform
 
 SEARCH_ENGINES = [
     "duck_http",
@@ -79,7 +81,11 @@ async def use_playwright_search(query: str, engine: str) -> List[str]:
     await rate_limiter.acquire(engine)
     urls = []
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False)
+        # Detect server environment via SSH
+        is_server = os.getenv('SSH_CLIENT') is not None or os.getenv('SSH_TTY') is not None
+        headless_mode = is_server
+
+        browser = await p.chromium.launch(headless=headless_mode)
         page = await browser.new_page()
 
         try:
