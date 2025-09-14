@@ -55,7 +55,7 @@ async def main() -> None:
                 selector_map = state.selector_map
                 page         = await browser_session.get_current_page()
 
-                import pdb; pdb.set_trace()
+                # import pdb; pdb.set_trace()
 
                 # print("DEBUG current url:", page.url)
                 # print("DEBUG selector_map size:", len(selector_map))
@@ -71,7 +71,7 @@ async def main() -> None:
 
             print("\nAvailable clickable/input elements (LLM format):")
             print(state.element_tree.clickable_elements_to_string(include_attributes=["id", "name", "placeholder", "type"])[:200])
-            import pdb; pdb.set_trace()
+            # import pdb; pdb.set_trace()
 
             print("\nExamples you can try (copy-paste):")
             print('  {"click_element_by_index": {"index": 44}}')

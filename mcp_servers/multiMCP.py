@@ -29,6 +29,7 @@ class MCP:
         self.transport = transport
         self.session: Optional[ClientSession] = None
         self.session_context = None
+        self._session_stack = []  # Track context managers
 
     async def ensure_session(self):
         if self.session:
@@ -48,9 +49,14 @@ class MCP:
         else:
             raise ValueError(f"Unsupported transport: {self.transport}")
 
+        # ✅ Proper async context management
         read, write = await self.session_context.__aenter__()
+        self._session_stack.append(('context', self.session_context))
+        
         self.session = ClientSession(read, write)
         await self.session.__aenter__()
+        self._session_stack.append(('session', self.session))
+        
         await self.session.initialize()
         return self.session
 
@@ -64,10 +70,20 @@ class MCP:
         return await session.call_tool(tool_name, arguments)
 
     async def shutdown(self):
-        if self.session:
-            await self.session.__aexit__(None, None, None)
-        if self.session_context:
-            await self.session_context.__aexit__(None, None, None)
+        # ✅ Exit in reverse order (LIFO) with proper error handling
+        for item_type, item in reversed(self._session_stack):
+            try:
+                await item.__aexit__(None, None, None)
+            except asyncio.CancelledError:
+                # ✅ Gracefully handle cancellation during shutdown
+                log_step(f"⚠️  {item_type} shutdown cancelled (program terminating)", symbol="→ ")
+                break  # Stop trying to shutdown remaining items
+            except Exception as e:
+                log_error(f"Error shutting down {item_type}: {e}")
+        
+        self._session_stack.clear()
+        self.session = None
+        self.session_context = None
 
 class MultiMCP:
     def __init__(self, server_configs: List[dict]):
@@ -194,15 +210,17 @@ class MultiMCP:
                 tools.extend(self.server_tools[server])
         return tools
 
-    # async def shutdown(self):
-    #     for client in self.client_cache.values():
-    #         await client.shutdown()
-
-
     async def shutdown(self):
+        # ✅ Properly shutdown all clients with cancellation handling
         for client in self.client_cache.values():
-            if client.session:
-                await client.session.__aexit__(None, None, None)
-            if client.session_context:
-                await client.session_context.__aexit__(None, None, None)
+            try:
+                await client.shutdown()
+            except asyncio.CancelledError:
+                # ✅ Gracefully handle cancellation during shutdown
+                log_step("⚠️  Client shutdown cancelled (program terminating)", symbol="→ ")
+                break  # Stop trying to shutdown remaining clients
+            except Exception as e:
+                log_error(f"Error shutting down client: {e}")
+        
+        self.client_cache.clear()
 

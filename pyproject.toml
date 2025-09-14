@@ -35,4 +35,7 @@ dependencies = [
     "uvicorn>=0.34.2",
     "fastapi>=0.115.12",
     "sse-starlette>=2.3.4",
+    "psutil>=7.0.0",
+    "patchright>=1.52.5",
+    "posthog>=5.4.0",
 ]

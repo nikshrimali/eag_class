@@ -1,326 +1,327 @@
-import ast
-import asyncio
-import time
-import builtins
-import textwrap
-import re
 import os
 import json
-from datetime import datetime
+import time
+import asyncio
 from pathlib import Path
+from datetime import datetime
+from typing import Dict, Any, List, Optional
 import traceback
-from utils.utils import log_json_block, log_step, log_error, log_json_block
-from agent.agentSession import ExecutionSnapshot
 
-ALLOWED_MODULES = {
-    "math", "random", "re", "datetime", "time", "collections", "itertools",
-    "statistics", "string", "functools", "operator", "json", "pprint", "copy",
-    "typing", "uuid", "hashlib", "base64", "hmac", "struct", "decimal", "fractions"
+# Simple imports for Python execution
+SAFE_BUILTINS = {
+    '__builtins__': {
+        'len': len, 'str': str, 'int': int, 'float': float, 'bool': bool,
+        'list': list, 'dict': dict, 'tuple': tuple, 'set': set,
+        'enumerate': enumerate, 'range': range, 'zip': zip,
+        'print': print, 'type': type, 'isinstance': isinstance,
+        'ValueError': ValueError, 'TypeError': TypeError, 'KeyError': KeyError,
+        'IndexError': IndexError, 'FileNotFoundError': FileNotFoundError,
+        'Exception': Exception, 'min': min, 'max': max, 'sum': sum,
+        'open': open, 'json': json, 'os': os, 'Path': Path
+    }
 }
 
-SAFE_BUILTINS = [
-    # Core types and structure
-    "bool", "int", "float", "str", "list", "dict", "set", "tuple", "complex",
+def log_step(message, symbol="🔧"):
+    """Simple logging with timestamp"""
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    print(f"{symbol} [{timestamp}] {message}")
+
+async def process_direct_files(files_dict: Dict[str, str], session_id: str) -> Dict[str, Any]:
+    """
+    Process direct file creation from CoderAgent 'files' field
     
-    # Iteration and collection helpers
-    "range", "enumerate", "zip", "map", "filter", "reversed", "next",
+    Args:
+        files_dict: {"filename.html": "content", "styles.css": "content"}
+        session_id: Session identifier
+        
+    Returns:
+        Results with created file paths and metadata
+    """
+    start_time = time.perf_counter()
     
-    # Logic and math
-    "abs", "round", "divmod", "pow", "sum", "min", "max", "all", "any",
+    # Setup session directory
+    output_dir = Path(f"media/generated/{session_id}")
+    output_dir.mkdir(parents=True, exist_ok=True)
     
-    # String and character
-    "ord", "chr", "len", "sorted",
-    
-    # Type inspection
-    "isinstance", "issubclass", "type", "id",
-    
-    # Functional
-    "callable", "hash", "format",
-    
-    # Import-related
-    "__import__",
-
-    # Output and utility
-    "print", "locals", "globals", "repr"
-]
-
-MAX_FUNCTIONS = 20
-TIMEOUT_PER_FUNCTION = 50
-
-class KeywordStripper(ast.NodeTransformer):
-    """Rewrite all function calls to remove keyword args and keep only values as positional."""
-    def visit_Call(self, node):
-        self.generic_visit(node)
-        if node.keywords:
-            # Convert all keyword arguments into positional args (discard names)
-            for kw in node.keywords:
-                node.args.append(kw.value)
-            node.keywords = []
-        return node
-
-
-# ───────────────────────────────────────────────────────────────
-# AST TRANSFORMER: auto-await known async MCP tools
-# ───────────────────────────────────────────────────────────────
-class AwaitTransformer(ast.NodeTransformer):
-    def __init__(self, async_funcs):
-        self.async_funcs = async_funcs
-
-    def visit_Call(self, node):
-        self.generic_visit(node)
-        if isinstance(node.func, ast.Name) and node.func.id in self.async_funcs:
-            return ast.Await(value=node)
-        return node
-
-
-
-def fix_unterminated_triple_quotes(code: str) -> str:
-    import re
-    triple_quotes = re.findall(r'''"""''', code)
-    if len(triple_quotes) % 2 != 0:
-        log_error("Fixing unterminated triple-quoted string...", symbol="⚠️ ")
-        return code + '\n"""'
-    return code
-
-
-def build_safe_globals(mcp_funcs: dict, multi_mcp=None, session_id: str = None) -> dict:
-    safe_globals = {
-        "__builtins__": {
-            k: getattr(builtins, k) for k in SAFE_BUILTINS
-        },
-        **mcp_funcs,
+    results = {
+        "created_files": [],
+        "file_count": 0,
+        "total_size": 0,
+        "status": "success",
+        "errors": []
     }
-
-    for module in ALLOWED_MODULES:
-        safe_globals[module] = __import__(module)
-
-    safe_globals["final_answer"] = lambda x: safe_globals.setdefault("result_holder", x)
-
-    if session_id:
-        safe_globals.update(load_session_vars(session_id))
-
-    if multi_mcp:
-        async def parallel(*tool_calls):
-            coros = [multi_mcp.function_wrapper(tool_name, *args) for tool_name, *args in tool_calls]
-            return await asyncio.gather(*coros)
-        safe_globals["parallel"] = parallel
-
-    # Allow both direct access (`urls`) and schema-style (`globals_schema.get("urls", "")`)
-    safe_globals["globals_schema"] = {
-        k: v for k, v in safe_globals.items() if k not in {"__builtins__", "final_answer", "parallel"}
-    }
-
-    return safe_globals
-
-
-def save_session_vars(session_id: str, variables: dict):
-    os.makedirs("action/sandbox_state", exist_ok=True)
-    path = f"action/sandbox_state/{session_id}.json"
-
-    # Load existing vars if any
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            existing = json.load(f)
-    except FileNotFoundError:
-        existing = {}
-
-    # Merge
-    merged = {**existing, **variables}
-
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(merged, f, indent=2, ensure_ascii=False)
-
-
-def load_session_vars(session_id: str) -> dict:
-    try:
-        with open(f"action/sandbox_state/{session_id}.json", "r", encoding="utf-8") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {}
-
-
-def count_function_calls(code: str) -> int:
-    tree = ast.parse(code)
-    return sum(isinstance(node, ast.Call) for node in ast.walk(tree))
-
+    
+    log_step(f"📁 Creating {len(files_dict)} files directly", symbol="🎯")
+    
+    for filename, content in files_dict.items():
+        try:
+            # Ensure safe filename (no path traversal)
+            safe_filename = Path(filename).name
+            filepath = output_dir / safe_filename
+            
+            # Write file with UTF-8 encoding (handles Unicode)
+            with open(filepath, 'w', encoding='utf-8') as f:
+                f.write(content)
+            
+            # Track results
+            file_size = len(content.encode('utf-8'))
+            results["created_files"].append(str(filepath))
+            results["total_size"] += file_size
+            
+            log_step(f"✅ Created {safe_filename} ({file_size:,} bytes)", symbol="📄")
+            
+        except Exception as e:
+            error_msg = f"Failed to create {filename}: {str(e)}"
+            results["errors"].append(error_msg)
+            results["status"] = "partial_failure"
+            log_step(f"❌ {error_msg}", symbol="🚨")
+    
+    results["file_count"] = len(results["created_files"])
+    results["execution_time"] = time.perf_counter() - start_time
+    
+    if results["created_files"]:
+        log_step(f"🎉 Created {results['file_count']} files in {results['execution_time']:.2f}s", symbol="✅")
+    
+    return results
 
 def make_tool_proxy(tool_name: str, mcp):
+    """Create async proxy function for MCP tools"""
     async def _tool_fn(*args):
         return await mcp.function_wrapper(tool_name, *args)
     return _tool_fn
 
-async def run_user_code(code: str, multi_mcp, session_id: str = "default_session") -> dict:
+async def execute_python_code_variant(code: str, multi_mcp, session_id: str, globals_schema: dict = None, inputs: dict = None) -> dict:
+    """
+    Execute a single Python code variant with safety
+    """
     start_time = time.perf_counter()
-    start_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    def is_json_serializable(value):
-        return isinstance(value, (str, int, float, bool, type(None), list, dict))
-
+    
+    # Setup execution environment
+    output_dir = Path(f"media/generated/{session_id}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    
+    # ✅ FIXED: Create tool proxies using function_wrapper
+    tool_funcs = {}
+    if multi_mcp:
+        for tool in multi_mcp.get_all_tools():
+            tool_funcs[tool.name] = make_tool_proxy(tool.name, multi_mcp)
+    
+    # Build safe execution context
+    safe_globals = {
+        **SAFE_BUILTINS,
+        **tool_funcs,  # ✅ FIXED: Spread tool functions directly
+        'multi_mcp': multi_mcp,
+        'session_id': session_id,
+        'output_dir': str(output_dir),
+        'inputs': inputs or {},
+        'globals_schema': globals_schema or {}
+    }
+    
+    # Add globals_schema variables
+    if globals_schema:
+        safe_globals.update(globals_schema)
+    
     try:
-        func_count = count_function_calls(code)
-        if func_count > MAX_FUNCTIONS:
-            return {
-                "status": "error",
-                "error": f"Too many functions ({func_count} > {MAX_FUNCTIONS})",
-                "execution_time": start_timestamp,
-                "total_time": str(round(time.perf_counter() - start_time, 3))
-            }
-
-        tool_funcs = {
-            tool.name: make_tool_proxy(tool.name, multi_mcp)
-            for tool in multi_mcp.get_all_tools()
-        }
-
-        sandbox = build_safe_globals(tool_funcs, multi_mcp, session_id)
+        # ✅ FIXED: Need to handle async execution properly
+        import ast
+        
+        # Parse and transform code to handle async tool calls
+        tree = ast.parse(code)
+        
+        # Create async wrapper function
+        func_body = tree.body
+        async_func = ast.AsyncFunctionDef(
+            name='__async_exec',
+            args=ast.arguments(
+                args=[], defaults=[], kwonlyargs=[], 
+                kw_defaults=[], posonlyargs=[], vararg=None, kwarg=None
+            ),
+            body=func_body,
+            decorator_list=[],
+            returns=None
+        )
+        
+        # Transform tool calls to be awaited
+        class AwaitTransformer(ast.NodeTransformer):
+            def visit_Call(self, node):
+                self.generic_visit(node)
+                if isinstance(node.func, ast.Name) and node.func.id in tool_funcs:
+                    return ast.Await(value=node)
+                return node
+        
+        async_func = AwaitTransformer().visit(async_func)
+        
+        # Create module with async function
+        module = ast.Module(body=[async_func], type_ignores=[])
+        ast.fix_missing_locations(module)
+        
+        # Compile and execute
+        compiled = compile(module, '<string>', 'exec')
         local_vars = {}
-
-        log_step(f"[CODE:]: {code}", symbol="🐍")
-
-        cleaned_code = fix_unterminated_triple_quotes(textwrap.dedent(code.strip()))
-        tree = ast.parse(cleaned_code)
-
-        # ─── AST Transformations ─────────────────────────────────────
-        tree = KeywordStripper().visit(tree)
-        tree = AwaitTransformer(set(tool_funcs)).visit(tree)
-
-        # Rewrite return <varname> → return {"varname": varname}
-        new_body = []
-        return_found = False
-        for node in tree.body:
-            if isinstance(node, ast.Return):
-                return_found = True
-                if isinstance(node.value, ast.Name):
-                    varname = node.value.id
-                    new_body.append(
-                        ast.Return(
-                            value=ast.Dict(
-                                keys=[ast.Constant(value=varname)],
-                                values=[ast.Name(id=varname, ctx=ast.Load())]
-                            )
-                        )
-                    )
-                else:
-                    new_body.append(node)
-            else:
-                new_body.append(node)
-
-        # If return is missing but 'result' exists, add `return result`
-        has_result_var = any(
-            isinstance(node, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "result" for t in node.targets)
-            for node in new_body
-        )
-        result_vars = {
-            node.targets[0].id
-            for node in tree.body
-            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-        }
-
-        if not return_found and "result" in result_vars:
-            new_body.append(ast.Return(value=ast.Name(id="result", ctx=ast.Load())))
-
-
-        ast.fix_missing_locations(tree)
-        tree.body = new_body
-        ast.fix_missing_locations(tree)
-
-        # ─── Wrap as async def __main() ──────────────────────────────
-        func_def = ast.AsyncFunctionDef(
-            name="__main",
-            args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
-            body=tree.body,
-            decorator_list=[]
-        )
-        wrapper = ast.Module(body=[func_def], type_ignores=[])
-        ast.fix_missing_locations(wrapper)
+        exec(compiled, safe_globals, local_vars)
         
-
-        compiled = compile(wrapper, filename="<user_code>", mode="exec")
-        exec(compiled, sandbox, local_vars)
-
-        # ─── Execute and collect result ──────────────────────────────
-        timeout = max(3, func_count * TIMEOUT_PER_FUNCTION)
-        returned = await asyncio.wait_for(local_vars["__main"](), timeout=timeout)
-
-        result_value = {}
+        # Execute the async function
+        result = await local_vars['__async_exec']()
         
-
-        def serialize_result(v):
-            if isinstance(v, (str, int, float, bool, type(None), list, dict)):
-                return v
-            elif hasattr(v, "success") and hasattr(v, "content") and hasattr(v, "error"):
-                # Handle ActionResultOutput from MCP tools
-                if not v.success:
-                    return f"Error executing tool: {v.error}"
-                return v.content if v.content else "Success"
-            elif hasattr(v, "content") and isinstance(v.content, list):
-                return "\n".join(x.text for x in v.content if hasattr(x, "text"))
-            else:
-                return str(v)
-
-        if isinstance(returned, dict) and list(returned.keys()) == ["result"]:
-            result_value = {"result": serialize_result(returned["result"])}
-        if isinstance(returned, dict):
-            result_value = {k: serialize_result(v) for k, v in returned.items()}
-            
-            # Check for MCP tool failures or error messages
-            for v in result_value.values():
-                if isinstance(v, str) and (
-                    v.lower().startswith("error executing tool") or
-                    v.lower().startswith("error:") or
-                    "failed" in v.lower()
-                ):
-                    return {
-                        "status": "error", 
-                        "error": v,
-                        "execution_time": start_timestamp,
-                        "total_time": str(round(time.perf_counter() - start_time, 3))
-                    }
-            
-            # Check if any MCP tool returned success=False
-            for k, v in returned.items():
-                if hasattr(v, "success") and not v.success:
-                    error_msg = v.error if hasattr(v, "error") and v.error else f"Tool {k} failed"
-                    return {
-                        "status": "error",
-                        "error": error_msg,
-                        "execution_time": start_timestamp,
-                        "total_time": str(round(time.perf_counter() - start_time, 3))
-                    }
-
-        else:
-            result_value = {"result": serialize_result(returned)}
-
-        # import pdb; pdb.set_trace()
-
+        # Find created files
+        created_files = []
+        if output_dir.exists():
+            created_files = [str(f) for f in output_dir.iterdir() if f.is_file()]
         
-
-        log_json_block("Executor result", result_value)
-
-        save_session_vars(session_id, result_value)
-        # import pdb; pdb.set_trace()
-
+        # Extract result
+        if result is None:
+            result = {k: v for k, v in local_vars.items() if not k.startswith('__')}
+        
         return {
             "status": "success",
-            "result": result_value,
-            "raw": result_value,
-            "execution_time": start_timestamp,
-            "total_time": str(round(time.perf_counter() - start_time, 3))
+            "result": result,
+            "created_files": created_files,
+            "execution_time": time.perf_counter() - start_time,
+            "error": None
+        }
+        
+    except Exception as e:
+        return {
+            "status": "failed",
+            "result": {},
+            "created_files": [],
+            "execution_time": time.perf_counter() - start_time,
+            "error": f"{type(e).__name__}: {str(e)}"
         }
 
-    except asyncio.TimeoutError:
-        return {
-            "status": "error",
-            "error": f"Execution timed out after {func_count * TIMEOUT_PER_FUNCTION} seconds",
-            "execution_time": start_timestamp,
-            "total_time": str(round(time.perf_counter() - start_time, 3))
-        }
+async def execute_code_variants(code_variants: dict, multi_mcp, session_id: str, globals_schema: dict = None, inputs: dict = None) -> dict:
+    """
+    Execute multiple code variants sequentially until one succeeds
+    """
+    start_time = time.perf_counter()
+    
+    # Sort variants by priority (CODE_1A, CODE_1B, CODE_1C)
+    sorted_variants = sorted(code_variants.items())
+    
+    log_step(f"🐍 Executing {len(sorted_variants)} Python code variants", symbol="🧪")
+    
+    all_errors = []
+    
+    for variant_name, code in sorted_variants:
+        log_step(f"⚡ Trying {variant_name}", symbol="🔬")
+        
+        result = await execute_python_code_variant(code, multi_mcp, session_id, globals_schema, inputs)
+        
+        if result["status"] == "success":
+            # Success!
+            result["successful_variant"] = variant_name
+            result["total_variants_tried"] = len(all_errors) + 1
+            result["all_errors"] = all_errors
+            
+            log_step(f"✅ {variant_name} succeeded!", symbol="🎉")
+            return result
+        else:
+            # Failed, try next
+            error_msg = f"{variant_name}: {result['error']}"
+            all_errors.append(error_msg)
+            log_step(f"❌ {variant_name} failed: {result['error']}", symbol="🚨")
+    
+    # All variants failed
+    log_step(f"💀 All {len(sorted_variants)} variants failed", symbol="❌")
+    return {
+        "status": "failed",
+        "result": {},
+        "created_files": [],
+        "execution_time": time.perf_counter() - start_time,
+        "error": f"All code variants failed. Errors: {'; '.join(all_errors)}",
+        "failed_variants": len(sorted_variants),
+        "all_errors": all_errors
+    }
+
+async def run_user_code(output_data: dict, multi_mcp, session_id: str = "default_session", globals_schema: dict = None, inputs: dict = None) -> dict:
+    """
+    Main execution function: handles direct files, Python code, or both
+    
+    Args:
+        output_data: CoderAgent output with 'files' and/or 'code_variants'
+        multi_mcp: MCP client for tool calls
+        session_id: Session identifier
+        globals_schema: Variables from previous tasks
+        inputs: Input data for current task
+        
+    Returns:
+        Combined results from file creation and/or code execution
+    """
+    start_time = time.perf_counter()
+    
+    results = {
+        "status": "success",
+        "session_id": session_id,
+        "operations": [],
+        "created_files": [],
+        "file_results": {},
+        "code_results": {},
+        "total_time": 0.0,
+        "error": None
+    }
+    
+    log_step(f"🚀 Executor starting for session {session_id}", symbol="⚡")
+    
+    try:
+        # Phase 1: Process Direct Files (if present)
+        if "files" in output_data and output_data["files"]:
+            log_step("📁 Phase 1: Direct file creation", symbol="🎯")
+            
+            file_results = await process_direct_files(output_data["files"], session_id)
+            results["file_results"] = file_results
+            results["operations"].append("direct_files")
+            results["created_files"].extend(file_results["created_files"])
+            
+            if file_results["status"] != "success":
+                results["status"] = "partial_failure"
+                results["error"] = f"File creation issues: {file_results.get('errors', [])}"
+        
+        # Phase 2: Execute Python Code (if present)
+        if "code_variants" in output_data and output_data["code_variants"]:
+            log_step("🐍 Phase 2: Python code execution", symbol="⚙️")
+            
+            code_results = await execute_code_variants(
+                output_data["code_variants"], multi_mcp, session_id, globals_schema, inputs
+            )
+            results["code_results"] = code_results
+            results["operations"].append("python_code")
+            
+            if code_results.get("created_files"):
+                results["created_files"].extend(code_results["created_files"])
+            
+            if code_results["status"] != "success":
+                if results["status"] == "success":
+                    results["status"] = "partial_failure"
+                results["error"] = f"Code execution failed: {code_results['error']}"
+        
+        # Phase 3: Validate
+        if not results["operations"]:
+            results["status"] = "no_operation"
+            results["error"] = "No files or code_variants found in output"
+            log_step("⚠️ Nothing to execute", symbol="🤔")
+        
+        results["total_time"] = time.perf_counter() - start_time
+        
+        # Summary
+        ops = ", ".join(results["operations"])
+        file_count = len(results["created_files"])
+        variant_info = ""
+        if results.get("code_results", {}).get("successful_variant"):
+            variant_info = f" ({results['code_results']['successful_variant']} succeeded)"
+        
+        log_step(f"🏁 Completed: {ops} | {file_count} files{variant_info} | {results['total_time']:.2f}s", symbol="🎯")
+        
+        return results
+        
     except Exception as e:
-        print("⚠️ Code execution error:\n", traceback.format_exc())
-        return {
-            "status": "error",
-            "error": f"{type(e).__name__}: {str(e)}",
-            "traceback": traceback.format_exc(),
-            "execution_time": start_timestamp,
-            "total_time": str(round(time.perf_counter() - start_time, 3))
-        }
+        results["status"] = "failed"
+        results["error"] = str(e)
+        results["total_time"] = time.perf_counter() - start_time
+        log_step(f"💥 Executor failed: {e}", symbol="❌")
+        return results
+
+# Backward compatibility function
+async def run_python_code_legacy(code: str, multi_mcp, session_id: str = "default_session", globals_schema: dict = None) -> dict:
+    """Legacy function for backward compatibility with old code paths"""
+    output_data = {"code_variants": {"CODE_1A": code}}
+    return await run_user_code(output_data, multi_mcp, session_id, globals_schema)

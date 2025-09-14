@@ -14,18 +14,29 @@ MODELS_JSON = ROOT / "config" / "models.json"
 PROFILE_YAML = ROOT / "config" / "profiles.yaml"
 
 class ModelManager:
-    def __init__(self):
+    def __init__(self, model_name: str = None):
         self.config = json.loads(MODELS_JSON.read_text())
         self.profile = yaml.safe_load(PROFILE_YAML.read_text())
 
-        self.text_model_key = self.profile["llm"]["text_generation"]
+        # 🎯 NEW: Use provided model_name or fall back to profile default
+        if model_name:
+            self.text_model_key = model_name
+        else:
+            self.text_model_key = self.profile["llm"]["text_generation"]
+        
+        # Validate that the model exists in config
+        if self.text_model_key not in self.config["models"]:
+            available_models = list(self.config["models"].keys())
+            raise ValueError(f"Model '{self.text_model_key}' not found in models.json. Available: {available_models}")
+            
         self.model_info = self.config["models"][self.text_model_key]
         self.model_type = self.model_info["type"]
 
-        # ✅ Gemini initialization with new library
+        # Initialize client based on model type
         if self.model_type == "gemini":
             api_key = os.getenv("GEMINI_API_KEY")
             self.client = genai.Client(api_key=api_key)
+        # Add other model types as needed
 
     async def generate_text(self, prompt: str) -> str:
         if self.model_type == "gemini":
